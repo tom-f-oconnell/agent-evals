@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-evals"
+version = "0.1.0"
+description = "evalkit: a small shared harness for agent and retrieval evaluations"
+requires-python = ">=3.10"
+authors = [{ name = "Tom O'Connell" }]
+# The package itself needs only the standard library.
+# stats.py and power.py may use numpy, which is why it is an extra.
+dependencies = []
+
+[project.optional-dependencies]
+stats = ["numpy"]
+dev = ["pytest", "numpy"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
