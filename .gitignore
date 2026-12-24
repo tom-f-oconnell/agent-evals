@@ -5,7 +5,7 @@ __pycache__/
 build/
 dist/
 .venv/
-# run output is made by commands, never committed
+# Run output is made by commands and is never committed.
 runs/
 out/
-*.jsonl
+jobs/

@@ -41,14 +41,17 @@ class Price:
         return 2 * self.input if self.cache_write_1h is None else self.cache_write_1h
 
 
-_PAGE = "Anthropic pricing page (claude.com/pricing), read on 2026-12-24"
+_PAGE = "platform.claude.com/docs/en/about-claude/pricing, read on 2026-12-24"
 
 #: Oldest first for each model. Add rows, do not change them.
+#: Columns: input, five-minute cache write, cache read, output, then the one-hour cache write.
 PRICES: tuple[Price, ...] = (
-    Price("claude-fable-5-2", 8.00, 10.00, 0.20, 40.00, "2026-12-24", _PAGE),
-    Price("claude-opus-5-6", 4.00, 5.00, 0.20, 20.00, "2026-12-24", _PAGE),
-    Price("claude-sonnet-5-6", 2.00, 2.50, 0.10, 10.00, "2026-12-24", _PAGE),
-    Price("claude-haiku-5-5", 0.10, 0.125, 0.01, 0.50, "2026-12-24", _PAGE,
+    Price("claude-fable-5-2", 8.00, 10.00, 0.20, 40.00, "2026-12-24", _PAGE, cache_write_1h=16.00),
+    Price("claude-opus-5-6", 4.00, 5.00, 0.20, 20.00, "2026-12-24", _PAGE, cache_write_1h=8.00),
+    Price("claude-sonnet-5-6", 2.00, 2.50, 0.10, 10.00, "2026-12-24", _PAGE, cache_write_1h=4.00),
+    # Haiku 5.5 is priced by prompt length. A request whose prompt (input plus cache reads plus
+    # cache writes) is over 100,000 tokens pays five times every price below.
+    Price("claude-haiku-5-5", 0.10, 0.125, 0.01, 0.50, "2026-12-24", _PAGE, cache_write_1h=0.20,
           long_prompt_over=100_000, long_prompt_factor=5.0),
     # The stub agent used in tests and dry runs. It costs nothing.
     Price("stub", 0.0, 0.0, 0.0, 0.0, "2000-01-01", "evalkit stub agent"),
@@ -95,6 +98,8 @@ def canonical(model: str) -> str:
     name = re.sub(r"@\d{8}$", "", name)  # ...@20261001
     name = re.sub(r"-\d{8}$", "", name)  # ...-20261001
     name = re.sub(r"-latest$", "", name)
+    if name == "stub" or name.startswith(("stub-", "stub_", "stub:")):
+        return "stub"  # "stub-strong", "stub-weak" and so on are all the stub agent
     return ALIASES.get(name, name)
 
 

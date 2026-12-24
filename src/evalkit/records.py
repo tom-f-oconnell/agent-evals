@@ -242,6 +242,11 @@ def write(path: str | os.PathLike, rec: "RunRecord | Iterable[RunRecord]") -> No
     for r in recs:
         if not isinstance(r, RunRecord):
             raise TypeError(f"records.write takes RunRecord objects, got {type(r).__name__}")
+        if r.extra.get("dry_run"):
+            raise ValueError(
+                f"{r.task_id} / {r.model}: this record comes from a dry run, in which no agent ran. "
+                "Dry runs are not results and are not written."
+            )
     if not recs:
         return
     data = "".join(r.to_json() + "\n" for r in recs).encode("utf-8")
@@ -303,6 +308,22 @@ def read(paths: "str | os.PathLike | Iterable[str | os.PathLike]") -> list[RunRe
                 except (ValueError, TypeError) as err:
                     raise ValueError(f"{path}, line {number}: {err}") from err
     return out
+
+
+def append_new(path: str | os.PathLike, recs: Iterable[RunRecord]) -> list[RunRecord]:
+    """Write only the records whose key is not in the file yet, and return those.
+
+    This makes an import safe to run twice: the second time writes nothing.
+    """
+    path = os.fspath(path)
+    seen = {r.key() for r in read(path)} if os.path.exists(path) else set()
+    fresh = []
+    for r in recs:
+        if r.key() not in seen:
+            seen.add(r.key())
+            fresh.append(r)
+    write(path, fresh)
+    return fresh
 
 
 def duplicates(recs: Iterable[RunRecord]) -> list[tuple]:
