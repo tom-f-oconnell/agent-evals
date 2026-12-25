@@ -65,6 +65,26 @@ report.model_table(records) -> str; report.comparisons(records, pairs) -> str
   `ratio_power`, `rerun_noise`. `python -m evalkit.power --help` prints tables from a shell.
 - `metrics`: `hit_at_k`, `recall_at_k`, `precision_at_k`, `first_rank`, `reciprocal_rank`, `dcg`, `ndcg`, `mean`.
   A ranked list is the grade of each result, best first.
+- What the search work found about the `claude` program (2.1.358), by running it against a stand-in for the model on
+  the same machine with marker lines planted where the program reads by itself. It matters to every eval that starts
+  `claude` through `agents`:
+  - `--bare` leaves only three built-in tools: Bash, Edit and Read. `--tools Grep,Glob,Read` then gives Read alone.
+    It also signs in with an API key only, so it can not run on a Claude plan.
+  - Without `--bare`, a plain `-p` run reads the user's `CLAUDE.md`, the folder's and its parents', the auto-memory
+    folder, and runs hooks from the user's settings. `--setting-sources "" --disable-slash-commands
+    --no-session-persistence --strict-mcp-config` with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment kept all
+    of them out, and Grep, Glob and an MCP server given with `--mcp-config` worked. `--safe-mode` also drops that MCP
+    server.
+  - The first line of a transcript (`system`, `init`) lists the tools the session really had, the MCP servers with
+    their state, and `apiKeySource`. With `--json-schema` the reply is in the last line as `structured_output`, and no
+    text message holds it.
+  - `--max-turns` is still accepted though `--help` no longer lists it. A request that the API refuses with 400 ends
+    the run at once with `is_error` true and subtype `success`. A 401 is tried 10 more times, about 3 minutes, and then
+    ends the same way with "Failed to authenticate" as its text.
+  - The program's own price for made-up token counts was the same as `pricing` for Opus 5.6, Fable 5.2, Sonnet 5.6 and
+    Haiku 5.5. With no `--effort` it asked for `medium` for all four.
+  The private repository's `search/headless.py` builds an agent with those flags and reads the first and last line of
+  a transcript. `search/stage2/rehearsal.py` is the stand-in and a rehearsal that needs no sign-in and costs nothing.
 
 ## Added by the bugfix work (nothing above is changed)
 - `RunRecord.tokens` may hold one more key, `cache_write_1h`: the part of `cache_write` that was written with the
