@@ -63,17 +63,22 @@ class LimitState:
     used: dict = field(default_factory=dict)  #: {window: share used, 0 to 1}
     resets: dict = field(default_factory=dict)  #: {window: when it resets}
     text: str = ""  #: the sentence the run ended with, when a limit ended it
+    #: The plan was refusing requests when the transcript ends, and the run did not end well, but its end does
+    #: not name a limit: it was stopped from outside while a limit held it, or it ended in words this module
+    #: does not know. ``hit`` stays False. A caller that must never score a limit as a failure looks at both.
+    held: bool = False
 
     @property
     def scope(self) -> str | None:
-        """ "all", "model", or None when no limit was hit. An unnamed limit counts as one on every model."""
-        if not self.hit:
+        """ "all", "model", or None when no limit was hit or held the run. An unnamed limit counts as one on every model."""
+        if not (self.hit or self.held):
             return None
         return "all" if self.kind is None or self.kind in SHARED_WINDOWS else "model"
 
     def to_dict(self) -> dict:
         return {"hit": self.hit, "kind": self.kind, "scope": self.scope, "resets_at": self.resets_at,
-                "paid_usage": self.paid_usage, "used": dict(self.used), "resets": dict(self.resets), "text": self.text}
+                "paid_usage": self.paid_usage, "used": dict(self.used), "resets": dict(self.resets), "text": self.text,
+                "held": self.held}
 
 
 def _number(x: object) -> float | None:
@@ -84,11 +89,12 @@ def read(path: str | os.PathLike) -> LimitState:
     """The limits as a Claude Code ``stream-json`` transcript shows them.
 
     A limit counts as hit only when it ended the run: a "rejected" event that a later request got
-    past is not a hit. A missing or empty file gives an empty state.
+    past is not a hit. A missing or empty file gives an empty state. ``held`` is set when the plan
+    was still refusing at the end of a run that did not end well and does not name a limit.
     """
     state = LimitState()
     rejected: LimitState | None = None
-    ended_by_limit = False
+    ended_by_limit, ended_well = False, False
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -125,11 +131,15 @@ def read(path: str | os.PathLike) -> LimitState:
                 # A 429 alone is not enough: the API also sends it when requests come too fast.
                 ended_by_limit = bool(event.get("is_error")) and (
                     event.get("api_error") == "usage_limit_reached" or bool(_LIMIT_TEXT.search(text)))
+                ended_well = not event.get("is_error")
                 state.text = text[:300] if ended_by_limit else ""
     if ended_by_limit:
         state.hit = True
         if rejected is not None:
             state.kind, state.resets_at = rejected.kind, rejected.resets_at
+    elif rejected is not None and not ended_well:
+        state.held = True
+        state.kind, state.resets_at = rejected.kind, rejected.resets_at
     return state
 
 

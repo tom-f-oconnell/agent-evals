@@ -133,3 +133,20 @@ def test_the_token_is_enough_when_the_program_can_not_say():
     # a key from a settings file would outrank the token, and that is said
     key = {"loggedIn": True, "authMethod": "api_key"}
     assert "not a Claude plan" in limits.check_plan_environment({limits.PLAN_TOKEN: "x" * 30}, status=key)[0]
+
+
+def test_a_run_that_was_stopped_while_a_limit_held_it_says_so(tmp_path):
+    refused = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day_opus", "resetsAt": 99.0}}
+    allowed = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour"}}
+    cut_off = limits.read(write(tmp_path / "a", refused))                          # no last line: a time limit ended it
+    assert cut_off.held and not cut_off.hit and (cut_off.kind, cut_off.resets_at, cut_off.scope) == ("seven_day_opus", 99.0, "model")
+    assert cut_off.to_dict()["held"] is True
+    other_words = limits.read(write(tmp_path / "b", refused, {"type": "result", "is_error": True, "result": "API Error: overloaded"}))
+    assert other_words.held and not other_words.hit
+    got_past = limits.read(write(tmp_path / "c", refused, allowed))
+    assert not got_past.held and got_past.scope is None
+    ended_well = limits.read(write(tmp_path / "d", refused, {"type": "result", "is_error": False, "result": "done"}))
+    assert not ended_well.held and not ended_well.hit
+    named = limits.read(os.path.join(DATA, "limit_five_hour.jsonl"))
+    assert named.hit and not named.held                                            # a limit that the run's end names is a hit
+    assert agents.read_claude_transcript(write(tmp_path / "e", refused)).status == "error"   # the status is the caller's to change
