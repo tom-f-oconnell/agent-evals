@@ -358,13 +358,12 @@ class _NumberTable:
             f = abs(float(token.replace("\u2212", "-").replace(",", "")))
         except ValueError:
             return True
-        if f == 0.0 or f != f or f == float("inf"):
+        if f == 0.0 or f != f:
             return False
-        try:
-            e = math.floor(math.log10(f))
-            lead = int(f / 10.0 ** (e - self.min_digits + 1))
-        except (ArithmeticError, ValueError):
-            return True  # too small or too large for a float: let the exact check decide
+        if not 1e-290 < f < 1e290:
+            return True  # too small or too large for float arithmetic: let the exact check decide
+        e = math.floor(math.log10(f))
+        lead = int(f / 10.0 ** (e - self.min_digits + 1))
         return (e, lead) in self.coarse or (e - 1, lead * 10) in self.coarse or (e + 1, lead // 10) in self.coarse
 
     def match(self, token: str) -> "_Number | None":
