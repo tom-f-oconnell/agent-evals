@@ -176,3 +176,43 @@ runs, block every address but the model's, and take the token out of what the ru
   - `CLAUDE_CONFIG_DIR` set to an empty folder hides a sign-in that is kept on the machine. The search tests use that.
   - None of this holds back another process of the same user, which can read a session's environment and the files
     under `~/.claude`. So the advice above stands: a token made for the runs, revoked afterwards.
+
+### Added by the replay work for runs on a plan (nothing above is changed)
+
+- **`standin.StandIn`** takes three more arguments. `calls` is a list of `(tool name, input)` that a session is asked
+  for, one per turn. `watch` is a list of strings, and each entry of `requests` then has `watched`, the strings that the
+  request carried. A marker planted in a file shows that way whether the file reached the model. `tls=(certificate,
+  key)` makes it answer over HTTPS. Each entry of `requests` also has `path`, `server_tools`, `mcp_servers` and
+  `betas`, and `other` lists the requests that were not for the model.
+- **A sealed container needs the stand-in over HTTPS.** With a plain `http://` address Claude Code sends the request
+  to the proxy as it is, and the proxy passes `CONNECT` and nothing else, so the session ends at once with "403".
+  The replay rehearsal makes a certificate for the machine's address on Docker's bridge, mounts it, names it in
+  `NODE_EXTRA_CA_CERTS`, and starts a second proxy whose allow-list is that one address.
+- **`sandbox.NETWORK_OPTIONS`** holds `com.docker.network.bridge.gateway_mode_ipv4=isolated`, and `setup_commands`
+  makes the network with it. Without it an internal network still gives the machine an address on it, and a sealed
+  container reached a listener of the machine there. Docker knows the option from version 27.1.
+- **The self-test** also asks for an outside name (which must not resolve), tries the machine's own addresses, waits
+  for a proxy that was just started, and reads the memory and process limits on a system with cgroup v1.
+  `sandbox.run_selftest(box, allow=...)` opens a port on the machine, runs the self-test in the box and returns
+  `(passed, report)`. `sandbox.machine_addresses` and `sandbox.Listener` are its parts.
+- **Real containers have run now** (Docker 29.10.2, cgroup v1): the proxy, the self-test with 16 checks in the replay
+  image, the grader without a network, and Claude Code 2.1.358 in the sealed container against the stand-in.
+- **The replay sessions no longer take their flags from `search/headless.py`.** `replay/session.py` holds them:
+  `--safe-mode --setting-sources "" --disable-slash-commands --no-session-persistence --strict-mcp-config --tools
+  Bash,Edit,Read,Write`, and the variables `CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
+  `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL` and `DISABLE_AUTOUPDATER`. Tried with 2.1.358 and a marker
+  in every place the program reads by itself (`replay/tests/test_replay_session.py` repeats it):
+  - A session without these takes in memory files of the user, the task's folder and its parents, rules, hooks,
+    skills, commands, agents, MCP servers, auto-memory and an installed plugin. With them it takes in none.
+  - `--setting-sources ""` does not keep auto-memory out. `--safe-mode` does, and so does either of the first two
+    variables.
+  - `--bare` gives another agent: the first request was 4,313 bytes against 17,925, and there is no Write tool. So
+    the replay runs start the same session for a plan and for an API key, and `--bare` is an option for a key only.
+- **The token in a container.** The shell that the model gets has no token variable. `/proc/$PPID/environ` has it.
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` would hide it, but the program then needs bubblewrap, which the image does not
+  have, and that was not tried further. A token that an agent commits is in a compressed git object, where
+  `limits.scrub` does not see it. The replay run script reads every object through `git cat-file` and deletes the
+  git folder of such a workspace after grading.
+- **A gap that is left.** Sealed containers that run at the same time share the network and can reach one another.
+  One run at a time rules it out.
