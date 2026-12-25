@@ -9,12 +9,19 @@ token. No request leaves this machine and nothing is used up.
     with server:
         ...  server.port, server.requests
 
+Three more things are there for checks of what a session is given. ``calls`` is a longer script:
+tool calls to ask for, one per turn. ``watch`` is a list of strings, and every request notes which
+of them it carried, so that a marker planted in a file shows whether the file reached the model.
+``tls`` makes it answer over HTTPS, for a harness whose only way out is a proxy that passes
+``CONNECT`` and nothing else.
+
 It keeps no key or token: of the sign-in it notes only which header was there.
 """
 from __future__ import annotations
 
 import gzip
 import json
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,12 +36,28 @@ class StandIn:
     ``command`` is the Bash command it asks for. ``limit_first`` is ``(model, kind, seconds)``: the
     first session of that model is cut short by a usage limit of that kind, which lifts after so
     many seconds.
+
+    ``calls`` replaces the one command by a list of ``(tool name, input)``. A session is asked for
+    them in order, one per turn, and a call whose tool the session does not have ends the script.
+    ``watch`` is strings to look for in every request, and ``tls`` is ``(certificate file, key
+    file)`` to answer over HTTPS.
+
+    ``requests`` holds one entry per model request: ``model``, ``tools``, ``signed_with``,
+    ``messages``, ``path``, ``watched`` (the strings of ``watch`` that the request carried),
+    ``server_tools`` (tools that the API itself would run, such as a web search), ``mcp_servers``
+    (how many the request asks the API to connect to) and ``betas``. ``other`` holds the method
+    and path of every request that was not one for the model.
     """
 
     def __init__(self, *, host: str = "127.0.0.1", port: int = 0, command: str = "true",
-                 limit_first: "tuple | None" = None):
+                 limit_first: "tuple | None" = None, calls: "list | None" = None, watch: tuple = (),
+                 tls: "tuple | None" = None):
         self.command, self.limit_first = command, limit_first
+        self.calls = [("Bash", {"command": command, "description": "a scripted step"})] if calls is None else list(calls)
+        self.watch = (watch,) if isinstance(watch, str) else tuple(watch)
+        self.scheme = "https" if tls else "http"
         self.requests: list = []
+        self.other: list = []
         self._limited = False
         self._lock = threading.Lock()
         stand_in = self
@@ -52,10 +75,12 @@ class StandIn:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def do_GET(self) -> None:
+            def _not_found(self) -> None:
+                with stand_in._lock:
+                    stand_in.other.append({"method": self.command, "path": self.path})
                 self._send(404, b'{"type":"error","error":{"type":"not_found_error","message":"a stand-in"}}')
 
-            do_HEAD = do_GET
+            do_GET = do_HEAD = _not_found
 
             def do_POST(self) -> None:
                 raw = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -66,10 +91,18 @@ class StandIn:
                 except ValueError:
                     body = {}
                 if "/v1/messages" not in self.path or "count_tokens" in self.path:
-                    return self.do_GET()
-                self._send(*stand_in._answer(body, [h for h in ("authorization", "x-api-key") if self.headers.get(h)]))
+                    return self._not_found()
+                seen = {"path": self.path, "watched": [w for w in stand_in.watch if w.encode() in raw],
+                        "betas": [b.strip() for b in (self.headers.get("anthropic-beta") or "").split(",") if b.strip()]}
+                signed_with = [h for h in ("authorization", "x-api-key") if self.headers.get(h)]
+                self._send(*stand_in._answer(body, signed_with, seen))
 
         self._server = ThreadingHTTPServer((host, port), Handler)
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            # the handshake waits for the thread that serves the connection, so a slow client holds up nobody else
+            self._server.socket = context.wrap_socket(self._server.socket, server_side=True, do_handshake_on_connect=False)
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -81,12 +114,19 @@ class StandIn:
         self._server.shutdown()
         self._server.server_close()
 
-    def _answer(self, body: dict, signed_with: list) -> tuple:
+    def _answer(self, body: dict, signed_with: list, seen: "dict | None" = None) -> tuple:
         model, messages = body.get("model") or "", body.get("messages") or []
-        tools = [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)]
-        used = any(m.get("role") == "assistant" for m in messages)
+        offered = [t for t in body.get("tools") or [] if isinstance(t, dict)]
+        tools = [t.get("name") for t in offered]
+        # every reply of this stand-in holds one call, so the turns so far are the calls so far
+        made = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant")
+        used = made > 0
+        entry = {"model": model, "tools": tools, "signed_with": signed_with, "messages": len(messages),
+                 "server_tools": [t.get("name") or t.get("type") for t in offered if t.get("type") not in (None, "custom")],
+                 "mcp_servers": len(body.get("mcp_servers") or []), "path": "", "watched": [], "betas": []}
+        entry.update(seen or {})
         with self._lock:
-            self.requests.append({"model": model, "tools": tools, "signed_with": signed_with, "messages": len(messages)})
+            self.requests.append(entry)
             cut = bool(self.limit_first) and self.limit_first[0] == model and used and not self._limited
             self._limited = self._limited or cut
         now = int(time.time())
@@ -97,9 +137,10 @@ class StandIn:
                     "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": str(now + int(seconds)),
                     "anthropic-ratelimit-unified-representative-claim": kind, "retry-after": str(int(seconds)),
                     "anthropic-ratelimit-unified-overage-status": "rejected", "x-should-retry": "false"}
-        if not used and "Bash" in tools:
-            block = {"type": "tool_use", "id": f"toolu_{len(self.requests)}", "name": "Bash", "input": {}}
-            delta = {"type": "input_json_delta", "partial_json": json.dumps({"command": self.command, "description": "a scripted step"})}
+        if made < len(self.calls) and self.calls[made][0] in tools:
+            name, call_input = self.calls[made]
+            block = {"type": "tool_use", "id": f"toolu_{len(self.requests)}", "name": name, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(call_input)}
             stop = "tool_use"
         else:
             block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "Done, said the stand-in."}, "end_turn"
