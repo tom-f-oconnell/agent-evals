@@ -92,9 +92,10 @@ def table(lines: Iterable[Mapping], left: "Mapping | None" = None, *, by: "str |
           title: str = "model", name: Callable[[Any], str] = str) -> str:
     """Tokens and list price per model, and what the runs that are left would use at the same rate.
 
-    ``left`` is ``{model: runs still to make}``. ``by`` names the field to group by, or is a
-    function of a line, for example one that gives "stage 2, opus". Sessions without tokens (one
-    that never started) are left out. A session that a limit cut short counts with what it used.
+    ``left`` is ``{model: runs still to make}``. Without it nothing is known about what is left,
+    and the table has no columns for that. ``by`` names the field to group by, or is a function
+    of a line, for example one that gives "stage 2, opus". Sessions without tokens (one that
+    never started) are left out. A session that a limit cut short counts with what it used.
     """
     key = by if callable(by) else (lambda x: x.get(by))
     groups: dict = {}
@@ -113,8 +114,10 @@ def table(lines: Iterable[Mapping], left: "Mapping | None" = None, *, by: "str |
         out = sum(x["tokens"].get("output", 0) for x in mine)
         rows.append([name(k), len(mine), report.usd(price), report.usd(price / len(mine)), f"{out / len(mine):,.0f}", n_left,
                      report.usd(n_left * price / len(mine))])
-    return report.table([title, "runs", "list price so far", "per run", "output tokens per run", "runs left",
-                         "list price of those"], rows)
+    head = [title, "runs", "list price so far", "per run", "output tokens per run", "runs left", "list price of those"]
+    if left is None:
+        head, rows = head[:5], [row[:5] for row in rows]
+    return report.table(head, rows)
 
 
 def notes(lines: list) -> list:

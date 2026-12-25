@@ -150,3 +150,29 @@ A Claude plan has usage limits where an API key has a bill, so runs on a plan ne
 An agent can read the token if it looks for it. Claude Code keeps it out of the shell it gives the model, but the process
 that holds it can be read through `/proc`. This was tried in a container with version 2.1.358. So use a token made for the
 runs, block every address but the model's, and take the token out of what the runs leave behind.
+
+### Added by the search work for runs on a plan (nothing above is changed)
+
+- **`limits.auth_status(binary, environ)`** returns what `claude auth status --json` says. No model is called, and it
+  answers in a fraction of a second. `authMethod` is "oauth_token" with the token variable, "claude.ai" for a sign-in
+  with a plan that is kept on the machine, "api_key" for a key, and "none". Seen with 2.1.358.
+- **`check_plan_environment(environ, status=...)`**: with `status`, a machine's own sign-in with a plan counts as much
+  as the token variable, and a sign-in that is not a plan's is a problem. Without `status` it is as before, which is
+  right for a container, where the token must be there.
+- **`LimitState.held`** is true when the plan was refusing requests at the end of a run that did not end well and whose
+  end names no limit, such as a session that a time limit stopped while a limit held it. `hit` stays false. A caller
+  should not score such a run as a timeout.
+- **`usage`** is the file of what runs on a plan used: `entry`, `note`, `read`, `weekly_rate`, `table`, `notes`,
+  `summary` and `parse_until`. The bug-fix benchmark's `planrun` has the same logic in its own copy.
+- The search sessions run on the machine itself, with `--restricted --setting-sources "" --disable-slash-commands
+  --no-session-persistence --strict-mcp-config`. Tried with 2.1.358 against the stand-in, with a made-up token:
+  - The flags work with a plan's sign-in. Every request was signed with it, the transcript's `apiKeySource` was "none",
+    and each session had one line with the plan's usage.
+  - A session with Read, Grep and Glob could not read its own environment. Read refuses `/proc/self/environ` as a
+    process file, and `--restricted` keeps Grep and Glob in the session's folder. An MCP server that the session
+    started did not have the token variable in its environment.
+  - With the token the program asked for no address but the stand-in. With a made-up sign-in kept in the home folder it
+    also tried `api.anthropic.com`, once a session. What it asks there was not seen.
+  - `CLAUDE_CONFIG_DIR` set to an empty folder hides a sign-in that is kept on the machine. The search tests use that.
+  - None of this holds back another process of the same user, which can read a session's environment and the files
+    under `~/.claude`. So the advice above stands: a token made for the runs, revoked afterwards.

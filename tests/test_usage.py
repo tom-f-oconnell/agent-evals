@@ -58,6 +58,8 @@ def test_the_table_and_the_sentences():
     by_step = usage.table([dict(x, step="judge") for x in lines], by=lambda x: (x["step"], x["model"]), title="step, model",
                           name=lambda k: ", ".join(k))
     assert "| step, model |" in by_step and "| judge, claude-opus-5-6 | 3 |" in by_step
+    # without a count of what is left, the table says nothing about it
+    assert "runs left" in text and "runs left" not in by_step and "| judge, claude-opus-5-6 | 3 | $8.20 | $2.73 | 10 |\n" in by_step + "\n"
     said = usage.summary(lines)
     assert "1 run(s) were cut short by a usage limit" in said and "never counted as failures" in said
     assert "The week's usage stands at 14% and resets" in said and "The five hours stand at 50%" in said
