@@ -289,6 +289,12 @@ def test_line_numbers_in_a_long_text():
     assert [h.kind for h in leaks.scan_text(text, ["the gate was closed"], ["0.9877"])] == ["phrase", "phrase"]
 
 
+def test_numbers_too_small_or_large_for_a_float_do_not_break_the_scan():
+    text = "tiny 4.9406564584124654e-324 and 1.2345e-320, huge 1.2345e400 and 9" + "9" * 400 + ", plain 0.28934"
+    hits = leaks.scan_text(text, [], ["0.2893", "1.2345e-320", "1.2345e400"])
+    assert sorted(h.needle for h in hits) == ["0.2893", "1.2345e-320", "1.2345e400"]
+
+
 def test_float_first_look_never_hides_a_match():
     # values on the edge of a power of ten and of a leading-digit boundary, written in several ways
     cases = [("1.2400", "1.24000001"), ("1.2400", "1.23996"), ("0.1000", "0.09999600"), ("9.9996", "9.99960"),

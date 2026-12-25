@@ -360,8 +360,11 @@ class _NumberTable:
             return True
         if f == 0.0 or f != f or f == float("inf"):
             return False
-        e = math.floor(math.log10(f))
-        lead = int(f / 10.0 ** (e - self.min_digits + 1))
+        try:
+            e = math.floor(math.log10(f))
+            lead = int(f / 10.0 ** (e - self.min_digits + 1))
+        except (ArithmeticError, ValueError):
+            return True  # too small or too large for a float: let the exact check decide
         return (e, lead) in self.coarse or (e - 1, lead * 10) in self.coarse or (e + 1, lead // 10) in self.coarse
 
     def match(self, token: str) -> "_Number | None":
