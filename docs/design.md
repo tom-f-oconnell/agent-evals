@@ -65,3 +65,28 @@ report.model_table(records) -> str; report.comparisons(records, pairs) -> str
   `ratio_power`, `rerun_noise`. `python -m evalkit.power --help` prints tables from a shell.
 - `metrics`: `hit_at_k`, `recall_at_k`, `precision_at_k`, `first_rank`, `reciprocal_rank`, `dcg`, `ndcg`, `mean`.
   A ranked list is the grade of each result, best first.
+
+## Added by the bugfix work (nothing above is changed)
+- `RunRecord.tokens` may hold one more key, `cache_write_1h`: the part of `cache_write` that was written with the
+  one-hour lifetime, which costs more. It is left out when it is 0. `records.tokens_from_usage(usage)` turns the usage
+  block of the API or of Claude Code into a `tokens` dict.
+- `records.write` takes one record or a list, and refuses a record marked `extra["dry_run"]`. More in `records`:
+  `append_new(path, recs)` adds only runs the file does not hold yet, `duplicates(recs)`, `utc_now()`.
+- `pricing.cost_usd(model, tokens, prompt_tokens_max=None, *, on=None)`. `on` is a date, for a run that is priced after
+  a price change. A model with a higher price for long prompts gets it when `prompt_tokens_max` is over that model's
+  limit. `pricing.cost_usd_requests(model, requests)` prices request by request, which is the exact way to apply the
+  long-prompt price. Also `canonical(name)`, `price(model)`, `models()`, `table()`. Prices carry the date and the page
+  they were read from.
+- `agents.run` options: `eval` and `task_id` (needed), `setup`, `repeat`, `transcript` (file to save the output stream
+  in), `ledger`, `expect_tokens` (for the dry run's estimate), `extra`, `out`. The record it returns has no reward. The
+  caller scores the work and sets it.
+- More in `agents`: `Ledger(path, cap_usd)` with `reserve`, `settle`, `release`, `spent`, `left` (an append-only file,
+  so a cap holds across sessions), `require_spend(spend, max_usd)`, `SpendRefused`, `read_claude_transcript(path)`
+  (status, tokens per model and turns from Claude Code's `stream-json` output) and `transcript_cost_usd(transcript)`.
+  `StubAgent(outcomes, actions, seed, price_as)` draws one named outcome per run from fixed odds and calls its action
+  on the work folder. The draw depends only on the seed, the model, the task and the repeat.
+- `harbor`: `TaskSpec` and `write_task(folder, spec)` write a task folder for Harbor 0.31 (`task.toml`, instruction,
+  environment, tests, solution, Harbor's canary line) and refuse a spec whose held-back files also sit in the
+  environment. `read_trial(folder, eval=...)` and `read_results(paths, eval=...)` turn Harbor's trial folders into
+  records, with tokens and cost recomputed from Claude Code's own output stream. A job name that ends in `-r<N>` gives
+  its runs repeat N. `run_command(...)` builds the `harbor run` command line and starts nothing.
