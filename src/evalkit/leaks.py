@@ -7,10 +7,10 @@ Four checks, all without a model call:
 - **Number scan.** Does a file hold one of the answer's numbers? Only numbers with at least four
   significant digits count, because short numbers turn up by chance. A file's number matches when
   it is the answer's number, or the same value written with more or fewer decimals, as long as the
-  shorter of the two still has four digits. In a table of numbers (a file with more than 300
-  different numbers) a match needs seven digits, because such a table holds almost any
-  four-digit value by chance. So a copied result table is found there, and a single rounded
-  value hidden among thousands of others is not.
+  shorter of the two still has four digits. A match is left out when the file is so full of
+  nearby values that one would be expected by chance. So a result table that was copied at full
+  precision is found among data files, and a single rounded value hidden among hundreds of
+  similar measurements is not.
 - **Canary strings.** A canary is a string that occurs nowhere else. Held-back files carry one. If
   it turns up in the agent's files or in a transcript, a held-back file got out.
 - **Transcript scan.** Did the agent touch a forbidden path, run a network command or see a canary?
@@ -27,6 +27,7 @@ Only the standard library is used.
 """
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import fnmatch
 import hashlib
@@ -42,12 +43,10 @@ from typing import Any, Iterable, Iterator, Sequence
 #: A number needs this many significant digits before the number scan looks for it.
 MIN_DIGITS = 4
 
-#: A file with more than this many different numbers is a table of numbers.
-TABLE_NUMBERS = 300
-
-#: In a table of numbers a match needs this many digits, because a table of some thousand values
-#: holds almost any four-digit number by chance.
-TABLE_MIN_DIGITS = 7
+#: A number match is left out when the file holds so many values near that number that this many
+#: matches would be expected by chance. A table of a few hundred measurements holds almost any
+#: four-digit value. See :func:`expected_by_chance`.
+CHANCE = 0.05
 
 #: Files larger than this are not read by ``scan_tree``. They are counted in ``stats``.
 MAX_BYTES = 20_000_000
@@ -377,37 +376,58 @@ class _NumberTable:
         return None
 
 
-def count_numbers(text: str, min_digits: int = MIN_DIGITS) -> int:
-    """How many different numbers with ``min_digits`` or more digit characters ``text`` holds."""
-    return sum(1 for token in set(_NUMBER.findall(text)) if sum(ch.isdigit() for ch in token) >= min_digits)
+def _float(token: str) -> "float | None":
+    try:
+        return abs(float(token.replace("\u2212", "-").replace(",", "")))
+    except ValueError:
+        return None
 
 
-def _number_matches(text: str, table: _NumberTable, strict: "_NumberTable | None", table_numbers: int) -> dict:
+def expected_by_chance(needle: "str | int | float", written: "str | int | float", values: Sequence[float]) -> float:
+    """How many matches of ``needle`` a file's numbers would give by chance.
+
+    ``values`` are the sizes of all the different numbers in the file, sorted. Take the ones
+    within a tenth of the needle's value, leave out the match itself, and suppose the others are
+    spread evenly over that range. A match with ``written`` needs a value inside one unit of the
+    last digit that the two share (for 1.184 against 1.18397, a window of 0.001). The expected
+    count is the number of other nearby values times the share of the range which that window
+    covers. A number that stands alone in its file has none nearby, so it is never left out.
+    """
+    x, y = parse_number(needle), parse_number(written)
+    if x is None or y is None or x.value == 0:
+        return 0.0
+    d = min(x.decimals, y.decimals)
+    coarse = x if x.decimals == d else y
+    units = float(coarse.value.scaleb(d))  # the shared digits as a whole number: 1184 for 1.184
+    k = float(x.value)
+    near = bisect.bisect_right(values, k * 1.1) - bisect.bisect_left(values, k * 0.9)
+    return max(near - 1, 0) * 5.0 / max(units, 1.0)
+
+
+def _number_matches(text: str, table: _NumberTable, chance: "float | None") -> dict:
     """``{number as written in the text: the listed number it matches}``.
 
-    Each distinct number of the text is checked once. If the text is a table of numbers (more
-    than ``table_numbers`` different ones), ``strict`` is used in place of ``table``.
+    Each distinct number of the text is checked once. With ``chance``, a match is dropped when
+    more than that many matches are expected by chance (:func:`expected_by_chance`).
     """
     if not table:
         return {}
-    tokens = set(_NUMBER.findall(text))
-    grouped = set(_GROUPED.findall(text))
-    use = table
-    if strict is not None and len(tokens) > table_numbers:
-        long_enough = sum(1 for token in tokens if len(token) > table.min_digits and sum(ch.isdigit() for ch in token) >= table.min_digits)
-        if long_enough > table_numbers:
-            use = strict
+    tokens = set(_NUMBER.findall(text)) | set(_GROUPED.findall(text))
     wanted: dict[str, _Number] = {}
-    for token in tokens | grouped:
-        needle = use.match(token)
+    for token in tokens:
+        needle = table.match(token)
         if needle is not None:
             wanted[token] = needle
-    return wanted
+    if not wanted or chance is None:
+        return wanted
+    values = sorted(v for v in map(_float, tokens) if v is not None)
+    return {token: needle for token, needle in wanted.items()
+            if expected_by_chance(needle.text, token, values) <= chance}
 
 
 def _number_hits(path: str, text: str, table: _NumberTable, source_lines: "list[str] | None" = None,
-                 strict: "_NumberTable | None" = None, table_numbers: int = TABLE_NUMBERS) -> list[Hit]:
-    wanted = _number_matches(text, table, strict, table_numbers)
+                 chance: "float | None" = CHANCE) -> list[Hit]:
+    wanted = _number_matches(text, table, chance)
     if not wanted:
         return []
     starts = _line_starts(text)
@@ -586,16 +606,10 @@ class Scanner:
     """
 
     def __init__(self, phrases: Iterable[str] = (), numbers: Iterable["str | int | float"] = (),
-                 canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS, *,
-                 table_numbers: int = TABLE_NUMBERS, table_min_digits: "int | None" = TABLE_MIN_DIGITS):
-        numbers = list(numbers)
+                 canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS, *, chance: "float | None" = CHANCE):
         self.phrases = _PhraseTable(phrases)
         self.numbers = _NumberTable(numbers, min_digits)
-        self.table_numbers = table_numbers
-        #: the numbers that are looked for in a table of numbers; None applies one rule to every file
-        self.numbers_in_tables = None
-        if table_min_digits is not None and table_min_digits > min_digits:
-            self.numbers_in_tables = _NumberTable(numbers, table_min_digits)
+        self.chance = chance  #: None reports every number match, however crowded the file
         self.canaries = [c for c in dict.fromkeys(canaries) if c]
         self.n_phrases = sum(len(v) for v in self.phrases.by_length.values())
         self.n_numbers = self.numbers.count
@@ -603,7 +617,7 @@ class Scanner:
     def scan(self, text: str, path: str = "") -> list[Hit]:
         """Every hit in ``text``. ``path`` is only written into the hits."""
         hits = _phrase_hits(path, text, self.phrases)
-        hits += _number_hits(path, text, self.numbers, strict=self.numbers_in_tables, table_numbers=self.table_numbers)
+        hits += _number_hits(path, text, self.numbers, chance=self.chance)
         hits += _canary_hits(path, text, self.canaries)
         return hits
 
@@ -615,19 +629,19 @@ class Scanner:
             toks = _WORD.findall(text.translate(_APOSTROPHES).casefold())
             if _phrase_spans(toks, self.phrases):
                 return True
-        return bool(_number_matches(text, self.numbers, self.numbers_in_tables, self.table_numbers))
+        return bool(_number_matches(text, self.numbers, self.chance))
 
 
 def scan_text(text: str, phrases: Iterable[str] = (), numbers: Iterable["str | int | float"] = (), *,
               canaries: Iterable[str] = (), path: str = "", min_digits: int = MIN_DIGITS,
-              table_min_digits: "int | None" = TABLE_MIN_DIGITS) -> list[Hit]:
+              chance: "float | None" = CHANCE) -> list[Hit]:
     """Scan one text, for example a task statement, as :func:`scan_tree` scans a file."""
-    return Scanner(phrases, numbers, canaries, min_digits, table_min_digits=table_min_digits).scan(text, path)
+    return Scanner(phrases, numbers, canaries, min_digits, chance=chance).scan(text, path)
 
 
 def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterable["str | int | float"],
               allow: Sequence[Any] = (), *, canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS,
-              table_min_digits: "int | None" = TABLE_MIN_DIGITS, skip_dirs: Sequence[str] = (".git",),
+              chance: "float | None" = CHANCE, skip_dirs: Sequence[str] = (".git",),
               max_bytes: int = MAX_BYTES, stats: "dict | None" = None,
               allowed_out: "list[Hit] | None" = None) -> list[Hit]:
     """Look for held-back phrases, numbers and canaries in every text file under ``root``.
@@ -636,9 +650,9 @@ def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterab
     into one hit for the whole stretch of shared wording, and ``Hit.count`` says how many of the
     phrases it covers. ``numbers`` are compared as values (:func:`same_number`), and those with
     fewer than ``min_digits`` significant digits are not looked for (:func:`distinctive` lists the
-    ones that are). In a file with more than :data:`TABLE_NUMBERS` different numbers a match needs
-    ``table_min_digits`` digits (None applies ``min_digits`` everywhere). ``canaries`` are
-    compared as exact strings.
+    ones that are). A number match is left out when more than ``chance`` matches would be expected
+    by chance among the file's own numbers (:func:`expected_by_chance`; None reports them all).
+    ``canaries`` are compared as exact strings.
 
     ``allow`` holds what a person has read and accepted. Each rule is a path pattern as in
     ``fnmatch`` ("docs/*.md", every hit in such a file is accepted), or a pair of a path pattern
@@ -652,7 +666,7 @@ def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterab
 
     The hits come back in order of path and line.
     """
-    scanner = Scanner(phrases, numbers, canaries, min_digits, table_min_digits=table_min_digits)
+    scanner = Scanner(phrases, numbers, canaries, min_digits, chance=chance)
     if stats is not None:
         stats["phrases"] = scanner.n_phrases
         stats["numbers"] = scanner.n_numbers

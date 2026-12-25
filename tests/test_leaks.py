@@ -282,10 +282,10 @@ def test_line_numbers_in_a_long_text():
     lines[1234] = "the gate was closed, 0.98765"
     lines[2999] = "and here THE GATE\twas closed again"
     text = "\n".join(lines)
-    hits = leaks.scan_text(text, ["the gate was closed"], ["0.9877"], path="big.csv", table_min_digits=None)
+    hits = leaks.scan_text(text, ["the gate was closed"], ["0.9877"], path="big.csv", chance=None)
     assert [(h.kind, h.line) for h in hits] == [("phrase", 1235), ("phrase", 3000), ("number", 1235)]
     assert hits[2].text == "the gate was closed, 0.98765"
-    # the text is a table of numbers, so by default four digits are not enough there
+    # the text holds about 200 other values within a tenth of that number, so by default it is not reported
     assert [h.kind for h in leaks.scan_text(text, ["the gate was closed"], ["0.9877"])] == ["phrase", "phrase"]
 
 
@@ -300,34 +300,42 @@ def test_float_first_look_never_hides_a_match():
 
 
 # ---------------------------------------------------------------------------------------------
-# tables of numbers
+# numbers that match by chance
 
-def _table_text(n_rows=120):
+def _table_text(n_rows=60, seed=1):
     import random
-    rng = random.Random(1)
-    return "\n".join(",".join(f"{rng.uniform(0, 3):.6f}" for _ in range(5)) for _ in range(n_rows))
+    rng = random.Random(seed)
+    return "\n".join(",".join(f"{rng.uniform(0.5, 2.0):.6f}" for _ in range(5)) for _ in range(n_rows))
 
 
-def test_a_table_of_numbers_needs_seven_digits(tmp_path):
-    table = _table_text()
-    assert leaks.count_numbers(table) > leaks.TABLE_NUMBERS
-    # a four-digit number: the table holds some value that rounds to it, by chance
-    some_value = table.split("\n")[7].split(",")[2]            # for example 1.234567
+def test_a_crowd_of_nearby_values_is_not_a_match(tmp_path):
+    table = _table_text()                                         # 300 measurements between 0.5 and 2
+    some_value = table.split("\n")[7].split(",")[2]               # one of them, for example 1.234567
     rounded = f"{float(some_value):.3f}"
     assert leaks.same_number(rounded, some_value)
     (tmp_path / "data.csv").write_text(table + "\n")
-    (tmp_path / "notes.md").write_text(f"The fit gave {rounded} on the held-out flies.\n")
+    (tmp_path / "notes.md").write_text(f"The fit gave {rounded} on the held-out flies, after 20 draws.\n")
+    (tmp_path / "test_x.py").write_text("EXPECTED = [0.25, 0.5, " + rounded + ", 12.0, 3.75, 100.0, 0.125, 6.5]\n")
     hits = leaks.scan_tree(tmp_path, [], [rounded])
-    assert [h.path for h in hits] == ["notes.md"]                # found in prose, not counted in the table
+    # found where it stands alone; in the table, a value that rounds to it is expected by chance
+    assert sorted(h.path for h in hits) == ["notes.md", "test_x.py"]
     # the same value at full precision is found in the table too: a copied result table does not hide
     hits = leaks.scan_tree(tmp_path, [], [some_value])
-    assert sorted(h.path for h in hits) == ["data.csv", "notes.md"]
-    # with one rule for every file, the table matches the short number as well
-    hits = leaks.scan_tree(tmp_path, [], [rounded], table_min_digits=None)
-    assert "data.csv" in {h.path for h in hits}
-    # a short file of numbers is not a table
-    (tmp_path / "small.csv").write_text("a,b\n" + some_value + ",2.5\n")
-    assert "small.csv" in {h.path for h in leaks.scan_tree(tmp_path, [], [rounded])}
+    assert sorted(h.path for h in hits) == ["data.csv", "notes.md", "test_x.py"]
+    # without the rule, the table matches the short number as well
+    assert "data.csv" in {h.path for h in leaks.scan_tree(tmp_path, [], [rounded], chance=None)}
+
+
+def test_expected_by_chance():
+    values = sorted([1.10, 1.15, 1.18397, 1.2, 1.25, 1.29, 3.0, 0.2])
+    # six values within a tenth of 1.184, five of them other than the match; the shared digits are 1184
+    assert leaks.expected_by_chance("1.184", "1.18397", values) == pytest.approx(5 * 5 / 1184)
+    # more shared digits, less chance
+    assert leaks.expected_by_chance("1.18397", "1.183970", values) == pytest.approx(5 * 5 / 118397)
+    # a number that stands alone is never a chance match, however few digits it has
+    assert leaks.expected_by_chance("1.184", "1.18397", [1.18397]) == 0
+    assert leaks.expected_by_chance("44", "44", [21.0, 44.0]) == 0
+    assert leaks.expected_by_chance("1.184", "1.18397", sorted([1.184 + i / 1000 for i in range(-50, 50)])) > leaks.CHANCE
 
 
 def test_stats_tell_binary_from_large(tmp_path):
