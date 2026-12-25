@@ -28,6 +28,7 @@ import dataclasses
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -145,36 +146,56 @@ class _PhraseTable:
         return bool(self.by_length)
 
 
-def _word_spans(text: str) -> tuple[list[str], list[int]]:
-    """The words of ``text`` and, for each, the line (from 1) it starts on."""
-    toks: list[str] = []
-    lines: list[int] = []
-    line = 1
-    last = 0
-    folded = text.translate(_APOSTROPHES)
-    # casefold can change a string's length for a few characters, so line numbers are counted on
-    # the text before folding and the words are folded one by one
-    for m in _WORD.finditer(folded):
-        line += folded.count("\n", last, m.start())
-        last = m.start()
-        toks.append(m.group(0).casefold())
-        lines.append(line)
-    return toks, lines
+def _line_starts(text: str) -> list[int]:
+    """The offset at which each line of ``text`` starts."""
+    starts = [0]
+    find = text.find
+    at = find("\n")
+    while at >= 0:
+        starts.append(at + 1)
+        at = find("\n", at + 1)
+    return starts
 
 
-def _phrase_hits(path: str, text: str, table: _PhraseTable, source_lines: list[str]) -> list[Hit]:
-    if not table:
-        return []
-    toks, lines = _word_spans(text)
+def _line_of(starts: list[int], offset: int) -> int:
+    """The line number, from 1, of the character at ``offset``."""
+    lo, hi = 0, len(starts)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if starts[mid] <= offset:
+            lo = mid
+        else:
+            hi = mid
+    return lo + 1
+
+
+def _phrase_spans(toks: list[str], table: _PhraseTable) -> list[tuple[int, int]]:
+    """Where a listed phrase occurs among the words ``toks``, as (first word, one past the last)."""
     spans: list[tuple[int, int]] = []
     for n, wanted in table.by_length.items():
         first = table.first_words[n]
+        if len(toks) < n or first.isdisjoint(toks):
+            continue  # no listed phrase can start anywhere in this file
         for i in range(len(toks) - n + 1):
             if toks[i] in first and " ".join(toks[i:i + n]) in wanted:
                 spans.append((i, i + n))
+    spans.sort()
+    return spans
+
+
+def _phrase_hits(path: str, text: str, table: _PhraseTable, source_lines: "list[str] | None" = None) -> list[Hit]:
+    if not table:
+        return []
+    folded = text.translate(_APOSTROPHES)
+    toks = _WORD.findall(folded.casefold())
+    spans = _phrase_spans(toks, table)
     if not spans:
         return []
-    spans.sort()
+    # line numbers are only needed now: find where each word starts, in the text before folding
+    offsets = [m.start() for m in _WORD.finditer(folded)]
+    starts = _line_starts(folded)
+    lines = folded.split("\n") if source_lines is None else source_lines
+    exact = len(offsets) == len(toks)  # folding changes the word count only for a few rare characters
     hits: list[Hit] = []
     start, end, count = spans[0][0], spans[0][1], 1
     for s, e in spans[1:] + [(len(toks) + 1, len(toks) + 1)]:
@@ -182,8 +203,8 @@ def _phrase_hits(path: str, text: str, table: _PhraseTable, source_lines: list[s
             end = max(end, e)
             count += 1
             continue
-        ln = lines[start]
-        hits.append(Hit("phrase", path, ln, " ".join(toks[start:end]), _line_text(source_lines, ln), count=count))
+        ln = _line_of(starts, offsets[start]) if exact else 0
+        hits.append(Hit("phrase", path, ln, " ".join(toks[start:end]), _line_text(lines, ln), count=count))
         start, end, count = s, e, 1
     return hits
 
@@ -283,15 +304,27 @@ class _NumberTable:
     def __init__(self, numbers: Iterable["str | int | float"], min_digits: int = MIN_DIGITS):
         self.min_digits = max(1, int(min_digits))
         self.buckets: dict[tuple[int, int], list[_Number]] = {}
+        self.coarse: set[tuple[int, int]] = set()
         self.count = 0
         seen: set[tuple[Decimal, int]] = set()
+        lo, hi = 10 ** (self.min_digits - 1), 10 ** self.min_digits - 1
         for item in numbers:
             n = parse_number(item)
             if n is None or n.value == 0 or n.digits < self.min_digits or (n.value, n.decimals) in seen:
                 continue
             seen.add((n.value, n.decimals))
-            self.buckets.setdefault(self._bucket(n.value), []).append(n)
+            e, lead = self._bucket(n.value)
+            self.buckets.setdefault((e, lead), []).append(n)
             self.count += 1
+            # every bucket a matching number in a file could fall in, also when a float is one off
+            for d in (-2, -1, 0, 1, 2):
+                near = lead + d
+                if near < lo:
+                    self.coarse.add((e - 1, hi - (lo - near) + 1))
+                elif near > hi:
+                    self.coarse.add((e + 1, lo + (near - hi) - 1))
+                else:
+                    self.coarse.add((e, near))
 
     def __bool__(self) -> bool:
         return self.count > 0
@@ -310,8 +343,20 @@ class _NumberTable:
         for key in keys:
             yield from self.buckets.get(key, ())
 
+    def _maybe(self, token: str) -> bool:
+        """A fast first look with ordinary floats. False means that ``token`` cannot match."""
+        try:
+            f = abs(float(token.replace("\u2212", "-").replace(",", "")))
+        except ValueError:
+            return True
+        if f == 0.0 or f != f or f == float("inf"):
+            return False
+        e = math.floor(math.log10(f))
+        lead = int(f / 10.0 ** (e - self.min_digits + 1))
+        return (e, lead) in self.coarse or (e - 1, lead * 10) in self.coarse or (e + 1, lead // 10) in self.coarse
+
     def match(self, token: str) -> "_Number | None":
-        if sum(ch.isdigit() for ch in token) < self.min_digits:
+        if len(token) < self.min_digits or not self._maybe(token):
             return None
         n = parse_number(token)
         if n is None or n.value == 0 or n.digits < self.min_digits:
@@ -322,20 +367,33 @@ class _NumberTable:
         return None
 
 
-def _number_hits(path: str, text: str, table: _NumberTable, source_lines: list[str]) -> list[Hit]:
+def _number_hits(path: str, text: str, table: _NumberTable, source_lines: "list[str] | None" = None) -> list[Hit]:
     if not table:
         return []
+    # each distinct number of the file is checked once, and the text is searched again only for those that match
+    wanted: dict[str, _Number] = {}
+    for pattern in (_NUMBER, _GROUPED):
+        for token in set(pattern.findall(text)):
+            if token not in wanted:
+                needle = table.match(token)
+                if needle is not None:
+                    wanted[token] = needle
+    if not wanted:
+        return []
+    starts = _line_starts(text)
+    lines = text.split("\n") if source_lines is None else source_lines
     hits: list[Hit] = []
     seen: set[tuple[int, str]] = set()
-    for number, line_text in enumerate(source_lines, 1):
-        if not any(ch.isdigit() for ch in line_text):
-            continue
-        for pattern in (_NUMBER, _GROUPED):
-            for m in pattern.finditer(line_text):
-                needle = table.match(m.group(0))
-                if needle is not None and (number, needle.text) not in seen:
-                    seen.add((number, needle.text))
-                    hits.append(Hit("number", path, number, needle.text, _cut(line_text, m.start())))
+    for pattern in (_NUMBER, _GROUPED):
+        for m in pattern.finditer(text):
+            needle = wanted.get(m.group(0))
+            if needle is None:
+                continue
+            number = _line_of(starts, m.start())
+            if (number, needle.text) not in seen:
+                seen.add((number, needle.text))
+                hits.append(Hit("number", path, number, needle.text, _cut(lines[number - 1], m.start() - starts[number - 1])))
+    hits.sort(key=lambda h: h.line)
     return hits
 
 
@@ -366,9 +424,11 @@ def find_canaries(text: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def _canary_hits(path: str, source_lines: list[str], canaries: Sequence[str]) -> list[Hit]:
+def _canary_hits(path: str, text: str, canaries: Sequence[str], source_lines: "list[str] | None" = None) -> list[Hit]:
+    if not canaries or not any(canary in text for canary in canaries):
+        return []
     hits = []
-    for number, line_text in enumerate(source_lines, 1):
+    for number, line_text in enumerate(text.split("\n") if source_lines is None else source_lines, 1):
         for canary in canaries:
             at = line_text.find(canary)
             if at >= 0:
@@ -477,19 +537,48 @@ def _allowed(hit: Hit, allow: Sequence[Any]) -> bool:
     return False
 
 
+class Scanner:
+    """Phrases, numbers and canaries prepared once, to scan many texts.
+
+    :func:`scan_tree` and :func:`scan_text` use one. Make your own to scan files one at a time,
+    or to ask only whether a text holds anything at all (:meth:`any`), which is quicker.
+    """
+
+    def __init__(self, phrases: Iterable[str] = (), numbers: Iterable["str | int | float"] = (),
+                 canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS):
+        self.phrases = _PhraseTable(phrases)
+        self.numbers = _NumberTable(numbers, min_digits)
+        self.canaries = [c for c in dict.fromkeys(canaries) if c]
+        self.n_phrases = sum(len(v) for v in self.phrases.by_length.values())
+        self.n_numbers = self.numbers.count
+
+    def scan(self, text: str, path: str = "") -> list[Hit]:
+        """Every hit in ``text``. ``path`` is only written into the hits."""
+        hits = _phrase_hits(path, text, self.phrases)
+        hits += _number_hits(path, text, self.numbers)
+        hits += _canary_hits(path, text, self.canaries)
+        return hits
+
+    def any(self, text: str) -> bool:
+        """True if ``text`` holds at least one of the phrases, numbers or canaries."""
+        if any(canary in text for canary in self.canaries):
+            return True
+        if self.phrases:
+            toks = _WORD.findall(text.translate(_APOSTROPHES).casefold())
+            if _phrase_spans(toks, self.phrases):
+                return True
+        if self.numbers:
+            for pattern in (_NUMBER, _GROUPED):
+                for token in set(pattern.findall(text)):
+                    if self.numbers.match(token) is not None:
+                        return True
+        return False
+
+
 def scan_text(text: str, phrases: Iterable[str] = (), numbers: Iterable["str | int | float"] = (), *,
               canaries: Iterable[str] = (), path: str = "", min_digits: int = MIN_DIGITS) -> list[Hit]:
     """Scan one text, for example a task statement, as :func:`scan_tree` scans a file."""
-    return _scan_one(path, text, _PhraseTable(phrases), _NumberTable(numbers, min_digits), list(canaries))
-
-
-def _scan_one(path: str, text: str, phrase_table: _PhraseTable, number_table: _NumberTable,
-              canaries: Sequence[str]) -> list[Hit]:
-    source_lines = text.split("\n")
-    hits = _phrase_hits(path, text, phrase_table, source_lines)
-    hits += _number_hits(path, text, number_table, source_lines)
-    hits += _canary_hits(path, source_lines, canaries)
-    return hits
+    return Scanner(phrases, numbers, canaries, min_digits).scan(text, path)
 
 
 def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterable["str | int | float"],
@@ -515,16 +604,14 @@ def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterab
 
     The hits come back in order of path and line.
     """
-    phrase_table = _PhraseTable(phrases)
-    number_table = _NumberTable(numbers, min_digits)
-    canary_list = [c for c in dict.fromkeys(canaries) if c]
+    scanner = Scanner(phrases, numbers, canaries, min_digits)
     if stats is not None:
-        stats["phrases"] = sum(len(v) for v in phrase_table.by_length.values())
-        stats["numbers"] = number_table.count
+        stats["phrases"] = scanner.n_phrases
+        stats["numbers"] = scanner.n_numbers
     rules = list(allow)
     hits: list[Hit] = []
     for rel, text in iter_text_files(root, skip_dirs=skip_dirs, max_bytes=max_bytes, stats=stats):
-        for hit in _scan_one(rel, text, phrase_table, number_table, canary_list):
+        for hit in scanner.scan(text, rel):
             if _allowed(hit, rules):
                 if allowed_out is not None:
                     allowed_out.append(hit)

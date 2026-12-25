@@ -260,3 +260,38 @@ def test_format_hits_is_readable():
     text = leaks.format_hits([leaks.Hit("phrase", "a.py", 3, "one two", "x one two y", count=2),
                               leaks.Hit("path", "t.jsonl", 9, "/mnt/data", "cat /mnt/data/x", "Bash.command")], limit=1)
     assert "a.py:3" in text and "(2 phrases)" in text and "1 more" in text
+
+
+# ---------------------------------------------------------------------------------------------
+# the reusable scanner
+
+def test_scanner_scans_many_texts_and_answers_any():
+    canary = leaks.new_canary("k", seed="s")
+    scanner = leaks.Scanner(["no power up to 3"], ["0.2893", "1302"], [canary])
+    assert scanner.n_phrases == 1 and scanner.n_numbers == 2
+    assert [h.kind for h in scanner.scan("No power,\nup to 3. And 0.28934.", "a.md")] == ["phrase", "number"]
+    assert scanner.scan("nothing here: 0.289 and 1303", "b.md") == []
+    for text, expected in (("No POWER up to 3", True), ("x 1,302 y", True), (f"# {canary}", True),
+                           ("power up to 3", False), ("0.2892 0.2894 13020", False), ("", False)):
+        assert scanner.any(text) is expected, text
+        assert bool(scanner.scan(text)) is expected, text
+
+
+def test_line_numbers_in_a_long_text():
+    lines = [f"row {i},{i * 0.001:.4f}" for i in range(1, 3001)]
+    lines[1234] = "the gate was closed, 0.98765"
+    lines[2999] = "and here THE GATE\twas closed again"
+    text = "\n".join(lines)
+    hits = leaks.scan_text(text, ["the gate was closed"], ["0.9877"], path="big.csv")
+    assert [(h.kind, h.line) for h in hits] == [("phrase", 1235), ("phrase", 3000), ("number", 1235)]
+    assert hits[2].text == "the gate was closed, 0.98765"
+
+
+def test_float_first_look_never_hides_a_match():
+    # values on the edge of a power of ten and of a leading-digit boundary, written in several ways
+    cases = [("1.2400", "1.24000001"), ("1.2400", "1.23996"), ("0.1000", "0.09999600"), ("9.9996", "9.99960"),
+             ("1000.5", "1000.50"), ("0.001234", "1.2340e-3"), ("123456", "123456.2"), ("1.0000", "0.99996"),
+             ("0.99996", "1.0000"), ("99.995", "99.9950"), ("2.5431e5", "254310.0")]
+    for needle, written in cases:
+        assert leaks.same_number(needle, written), (needle, written)
+        assert leaks.scan_text(f"value {written} here", [], [needle]), (needle, written)
