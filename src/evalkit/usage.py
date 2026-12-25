@@ -7,7 +7,7 @@ The file is JSON Lines and is only ever added to.
     usage.note(path, usage.entry("pilot-opus-q07", "claude-opus-5-6", "ok", tokens=rec.tokens,
                                  list_price_usd=rec.cost_usd, wall_s=rec.wall_s, limit=state))
     lines = usage.read(path)
-    print(usage.summary(lines, left={"claude-opus-5-6": 12}))
+    print(usage.summary(lines, left={"claude-opus-5-6": 12}))     # usage.table and usage.notes, together
 
 A session that a usage limit cut short gets a line too, with the status "limited", because what it
 used before the limit is gone all the same.
@@ -117,24 +117,21 @@ def table(lines: Iterable[Mapping], left: "Mapping | None" = None, *, by: "str |
                          "list price of those"], rows)
 
 
-def summary(lines: list, left: "Mapping | None" = None, **table_options: Any) -> str:
-    """The table, how many runs a limit cut short, where the week stands and what it is worth. Plain text."""
-    if not lines:
-        return "No runs on the plan yet."
-    out = [table(lines, left, **table_options)]
+def notes(lines: list) -> list:
+    """Sentences about the runs as a whole: how many a limit cut short, where the week stands, what it is worth."""
+    out = []
     limited = sum(x.get("status") == "limited" for x in lines)
     if limited:
-        out.append(f"\n{limited} run(s) were cut short by a usage limit. They are made again and never counted as failures.")
+        out.append(f"{limited} run(s) were cut short by a usage limit. They are made again and never counted as failures.")
     paid = sum(bool(x.get("paid_usage")) for x in lines)
     if paid:
-        out.append(f"\nWARNING: {paid} run(s) say they went on past the plan's limit on paid usage credits. Turn those off in "
+        out.append(f"WARNING: {paid} run(s) say they went on past the plan's limit on paid usage credits. Turn those off in "
                    "the account's usage settings.")
     last = next((x for x in reversed(lines) if (x.get("used") or {}).get("seven_day") is not None), None)
     if last is None:
-        out.append("\nNo reading of the week's usage in the transcripts yet. Look at the usage page of your account.")
-        return "\n".join(out)
+        return out + ["No reading of the week's usage in the transcripts yet. Look at the usage page of your account."]
     resets = last.get("resets") or {}
-    out.append(f"\nThe week's usage stands at {last['used']['seven_day']:.0%} and resets {limits.when(resets.get('seven_day'))}."
+    out.append(f"The week's usage stands at {last['used']['seven_day']:.0%} and resets {limits.when(resets.get('seven_day'))}."
                + (f" The five hours stand at {last['used']['five_hour']:.0%} and reset {limits.when(resets.get('five_hour'))}."
                   if last["used"].get("five_hour") is not None else ""))
     rate = weekly_rate(lines)
@@ -142,7 +139,14 @@ def summary(lines: list, left: "Mapping | None" = None, **table_options: Any) ->
         out.append(f"{rate['share']:.0%} of the week went with about {report.usd(rate['price'])} at list prices, so the whole "
                    f"week is worth roughly {report.usd(rate['whole_week'])} for this mix of models. Use the plan for nothing "
                    "else while you measure this. A model can also have a weekly limit of its own that this does not show.")
-    return "\n".join(out)
+    return out
+
+
+def summary(lines: list, left: "Mapping | None" = None, **table_options: Any) -> str:
+    """The table, then the sentences of :func:`notes`, as plain text."""
+    if not lines:
+        return "No runs on the plan yet."
+    return "\n\n".join([table(lines, left, **table_options), "\n".join(notes(lines))])
 
 
 def parse_until(text: "str | None") -> "float | None":

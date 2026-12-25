@@ -74,3 +74,9 @@ def test_a_stop_time():
     assert usage.parse_until(None) is None and usage.parse_until("") is None
     with pytest.raises(ValueError, match="2026-12-27T15:30Z, not 'Sunday'"):
         usage.parse_until("Sunday")
+
+
+def test_the_notes_are_the_sentences_without_the_table():
+    said = usage.notes([line(0.10, 5.0), line(0.14, 2.0, status="limited")])
+    assert len(said) == 3 and said[0].startswith("1 run(s) were cut short") and "stands at 14%" in said[1] and "roughly $50.00" in said[2]
+    assert usage.notes([line(None, 1.0)]) == ["No reading of the week's usage in the transcripts yet. Look at the usage page of your account."]
