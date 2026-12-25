@@ -16,13 +16,16 @@ the API does at a limit. No real plan has been run into its limit with this code
     state.used          {"five_hour": 0.12, "seven_day": 0.34}, the newest reading
 
 ``check_plan_environment`` says what in a shell's environment would make a plan run bill an API
-account instead. ``scrub`` takes a sign-in token out of files that a run left behind.
+account instead. ``auth_status`` asks the ``claude`` program what it is signed in with, for a
+machine that is signed in the normal way and has no token variable. ``scrub`` takes a sign-in
+token out of files that a run left behind.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
@@ -39,6 +42,10 @@ BILLING_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BAS
 
 #: The variable that holds a plan's token, made by ``claude setup-token``.
 PLAN_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+
+#: What ``claude auth status`` names as the sign-in when a plan pays: the token variable, and a
+#: sign-in that is kept on the machine (``claude``, then ``/login``). Seen with Claude Code 2.1.358.
+PLAN_SIGN_INS = ("oauth_token", "claude.ai")
 
 #: What such a token looks like.
 _TOKEN = re.compile(rb"sk-ant-[a-z]{2,8}[0-9]{0,3}-[A-Za-z0-9_\-]{16,}")
@@ -126,16 +133,57 @@ def read(path: str | os.PathLike) -> LimitState:
     return state
 
 
-def check_plan_environment(environ: Mapping[str, str], need_token: bool = True) -> list[str]:
-    """Problems with starting runs on a Claude plan from this environment. An empty list is good."""
+def auth_status(binary: str = "claude", environ: "Mapping[str, str] | None" = None, timeout_s: float = 30.0) -> dict:
+    """What the ``claude`` program says it is signed in with: the answer of ``claude auth status --json``.
+
+    It holds ``loggedIn`` and ``authMethod``, which is "oauth_token" for the token variable,
+    "claude.ai" for a sign-in with a plan that is kept on the machine, "api_key" for a key, and
+    "none". No model is called. An empty dict means that the program could not say: it is not
+    there, it is too old to know the command, or it did not answer with JSON.
+    """
+    try:
+        out = subprocess.run([binary, "auth", "status", "--json"], capture_output=True, text=True, timeout=timeout_s,
+                             stdin=subprocess.DEVNULL, env=None if environ is None else dict(environ))
+        found = json.loads(out.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def check_plan_environment(environ: Mapping[str, str], need_token: bool = True,
+                           status: "Mapping | None" = None) -> list[str]:
+    """Problems with starting runs on a Claude plan from this environment. An empty list is good.
+
+    ``status`` is what :func:`auth_status` returned. Pass it where the runs start on this machine
+    itself, so that the machine's own sign-in counts as much as the token variable. A sign-in that
+    is not a plan's is then a problem too. Without ``status`` only the variables are looked at, and
+    ``need_token`` says whether the token variable must be there (in a container it must).
+    """
     problems = []
     for name in BILLING_VARIABLES:
         if (environ.get(name) or "").strip():
             problems.append(f"{name} is set in this shell. With it a run would not use your plan and could cost money. "
                             f"Run `unset {name}` first.")
-    if need_token and not (environ.get(PLAN_TOKEN) or "").strip():
-        problems.append(f"{PLAN_TOKEN} is not set. Run `claude setup-token` where you are signed in, and put the token "
-                        "it prints in that variable, in this shell only.")
+    has_token = bool((environ.get(PLAN_TOKEN) or "").strip())
+    how = (f"Run `claude setup-token` where you are signed in, and put the token it prints in {PLAN_TOKEN}, "
+           "in this shell only.")
+    if status is None:
+        if need_token and not has_token:
+            problems.append(f"{PLAN_TOKEN} is not set. " + how)
+        return problems
+    method = (status.get("authMethod") or "") if status.get("loggedIn") else ""
+    provider = status.get("apiProvider") or "firstParty"
+    if method in PLAN_SIGN_INS and provider == "firstParty":
+        return problems  # the token, or this machine's own sign-in with a plan
+    if method and method != "none":
+        problems.append(f"The claude program says it is signed in with '{method}'"
+                        + (f" at '{provider}'" if provider != "firstParty" else "")
+                        + ", which is not a Claude plan, so a run could cost money. Sign in with your plan (`claude`, "
+                          f"then /login), or: {how[0].lower()}{how[1:]}")
+    elif not has_token:
+        problems.append(f"{PLAN_TOKEN} is not set, and the claude program "
+                        + ("is not signed in on this machine. " if status else "could not say whether this machine is signed in. ")
+                        + f"Sign in with your plan (`claude`, then /login), or: {how[0].lower()}{how[1:]}")
     return problems
 
 

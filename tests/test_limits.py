@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 
 import pytest
 
@@ -85,3 +86,50 @@ def test_scrub_takes_tokens_out(tmp_path):
     assert token not in (tmp_path / "a" / "log.txt").read_text() and "rest" in (tmp_path / "a" / "log.txt").read_text()
     assert b"plain-secret" not in other.read_bytes()
     assert limits.scrub([tmp_path], token) == []
+
+
+def program(path, text, code=0):
+    """A stand-in for the claude program that answers ``auth status --json`` with ``text``."""
+    path.write_text(f"#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ['auth', 'status', '--json'], sys.argv\n"
+                    f"print({text!r})\nsys.exit({code})\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_the_program_is_asked_what_it_is_signed_in_with(tmp_path):
+    stored = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}
+    assert limits.auth_status(program(tmp_path / "a", json.dumps(stored))) == stored
+    # it answers with exit status 1 when nobody is signed in, and the answer still counts
+    assert limits.auth_status(program(tmp_path / "b", '{"loggedIn": false, "authMethod": "none"}', code=1))["loggedIn"] is False
+    assert limits.auth_status(program(tmp_path / "c", "not json")) == {}
+    assert limits.auth_status(program(tmp_path / "d", "[1, 2]")) == {}
+    assert limits.auth_status(str(tmp_path / "no-such-program")) == {}
+
+
+def test_a_sign_in_kept_on_the_machine_counts_as_much_as_the_token():
+    stored = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
+    assert limits.check_plan_environment({}, status=stored) == []
+    assert limits.check_plan_environment({limits.PLAN_TOKEN: "x" * 30}, status={"loggedIn": True, "authMethod": "oauth_token"}) == []
+    # without the status only the variables count, as before
+    assert "setup-token" in limits.check_plan_environment({})[0] and limits.check_plan_environment({}, need_token=False) == []
+    # a variable that bills is a problem whatever the sign-in is
+    problems = limits.check_plan_environment({"ANTHROPIC_API_KEY": "k"}, status=stored)
+    assert len(problems) == 1 and "unset ANTHROPIC_API_KEY" in problems[0]
+
+
+@pytest.mark.parametrize("status, says", [
+    ({"loggedIn": False, "authMethod": "none"}, "is not signed in on this machine"),
+    ({}, "could not say whether this machine is signed in"),
+    ({"loggedIn": True, "authMethod": "api_key", "apiKeySource": "apiKeyHelper"}, "signed in with 'api_key', which is not a Claude plan"),
+    ({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "bedrock"}, "signed in with 'claude.ai' at 'bedrock'"),
+])
+def test_a_sign_in_that_is_not_a_plan_is_a_problem(status, says):
+    problems = limits.check_plan_environment({}, status=status)
+    assert len(problems) == 1 and says in problems[0] and "setup-token" in problems[0] and "/login" in problems[0]
+
+
+def test_the_token_is_enough_when_the_program_can_not_say():
+    assert limits.check_plan_environment({limits.PLAN_TOKEN: "x" * 30}, status={}) == []
+    # a key from a settings file would outrank the token, and that is said
+    key = {"loggedIn": True, "authMethod": "api_key"}
+    assert "not a Claude plan" in limits.check_plan_environment({limits.PLAN_TOKEN: "x" * 30}, status=key)[0]
