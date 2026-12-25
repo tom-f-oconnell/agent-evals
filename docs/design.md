@@ -113,3 +113,22 @@ report.model_table(records) -> str; report.comparisons(records, pairs) -> str
   environment. `read_trial(folder, eval=...)` and `read_results(paths, eval=...)` turn Harbor's trial folders into
   records, with tokens and cost recomputed from Claude Code's own output stream. A job name that ends in `-r<N>` gives
   its runs repeat N. `run_command(...)` builds the `harbor run` command line and starts nothing.
+
+## Added by the replay work (nothing above is changed)
+- `leaks.scan_tree` takes more keyword arguments: `canaries`, `min_digits` (4), `chance` (0.05; None switches the
+  rule off), `skip_dirs`, `max_bytes`, `stats` and `allowed_out`. An `allow` entry is a path pattern, or a pair of a
+  pattern and the needle. `leaks.scan_transcript` also takes `allowed_roots`, `network` and `allowed_tools`.
+- A phrase is a run of words, compared without case, punctuation or line breaks. A number matches by value when four
+  or more significant digits are shared, so "0.2893" finds "0.28934". The chance rule leaves out a match that the
+  file's other numbers would give anyway (`leaks.expected_by_chance`).
+- More in `leaks`: `Scanner` (build once, scan many texts), `phrases_from`, `known_phrases`, `ngrams`, `distinctive`,
+  `same_number`, `parse_number`, `new_canary`, `canary_line`, `find_canaries`, `iter_text_files`, `format_hits`.
+- `sandbox`: `Sandbox(...).command(inner)` builds the `docker run` line, and `problems(cmd)` reads a command back and
+  lists every way in which it is not sealed. `Sandbox.wrap` fits `agents.ClaudeCodeAgent(wrap=...)`. The command keeps
+  standard input open (`-i`), because a headless agent reads its prompt from it. `setup_commands()` makes the internal
+  network and the allow-list proxy, which is in the same file and logs every request with the run's id. With
+  `network="none", proxy=None` a container has no network at all, which is what a grader wants.
+  `python -m evalkit.sandbox setup|selftest|teardown` print their commands and run them only with `--run`.
+- Not run yet: any real container. The command builder, the check and the proxy (on loopback) are tested.
+- The private repository's `replay/run.py` takes its session flags from `search/headless.py` and leaves out
+  `--restricted`, because a replay agent must read the sibling repositories beside its working folder.
