@@ -100,6 +100,7 @@ class Sandbox:
     tmp_size: str = "2g"
     home_size: str = "1g"
     runtime: str = "docker"
+    stdin: bool = True  #: keep standard input open (``-i``): a headless agent reads its prompt from it
 
     def proxy_url(self) -> "str | None":
         """The proxy address as the agent gets it. The run id rides along as a user name."""
@@ -120,6 +121,8 @@ class Sandbox:
         uid, _, gid = self.user.partition(":")
         gid = gid or uid
         cmd = [self.runtime, "run", "--rm", "--init", "--pull=never"]
+        if self.stdin:
+            cmd.append("-i")  # without it Docker gives the command no standard input at all
         if self.name:
             cmd += ["--name", self.name]
         cmd += ["--network", self.network]
@@ -154,9 +157,10 @@ class Sandbox:
         cmd += ["-w", self.workdir, self.image]
         return cmd + [str(part) for part in inner]
 
-    def wrap(self, inner: Sequence[str]) -> list:
-        """Same as :meth:`command`. Its shape (a command in, a command out) suits an agent runner
-        that takes a function to wrap its command with."""
+    def wrap(self, inner: Sequence[str], workdir: "str | None" = None, env: "dict | None" = None) -> list:
+        """Same as :meth:`command`, in the shape that ``agents.ClaudeCodeAgent(wrap=...)`` calls:
+        ``wrap(command, workdir, env)``. The two extra arguments describe the process on the host
+        and are not used: the container's folder and variables are this sandbox's own."""
         return self.command(inner)
 
     def stop_command(self) -> list:

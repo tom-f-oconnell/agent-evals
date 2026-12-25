@@ -404,3 +404,20 @@ def test_cli_stops_at_the_first_failing_command(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
     assert sandbox.main(["setup", "--run"]) == 3
     assert capsys.readouterr().out.count("docker ") == 1
+
+
+def test_standard_input_is_kept_open_for_the_agents_prompt():
+    cmd = Sandbox(image="img", workspace="/runs/r1/ws").command(["claude", "-p"])
+    assert cmd[:6] == ["docker", "run", "--rm", "--init", "--pull=never", "-i"]
+    assert sandbox.problems(cmd, workspace_target="/work") == []
+    assert "-i" not in Sandbox(image="img", workspace="/runs/r1/ws", stdin=False).command(["true"])
+
+
+def test_wrap_fits_the_agent_runner():
+    from evalkit import agents
+    box = Sandbox(image="img", workspace="/runs/r1/ws", run_id="r1")
+    agent = agents.ClaudeCodeAgent(wrap=box.wrap)
+    inner = agent.command(model="claude-haiku-5-5", effort="low", max_usd=1.0)
+    cmd = agent.wrap(inner, "/runs/r1/ws", {"ANTHROPIC_API_KEY": "not-shown"})
+    assert cmd == box.command(inner) and cmd[-len(inner):] == inner
+    assert "not-shown" not in " ".join(cmd)
