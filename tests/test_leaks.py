@@ -282,9 +282,11 @@ def test_line_numbers_in_a_long_text():
     lines[1234] = "the gate was closed, 0.98765"
     lines[2999] = "and here THE GATE\twas closed again"
     text = "\n".join(lines)
-    hits = leaks.scan_text(text, ["the gate was closed"], ["0.9877"], path="big.csv")
+    hits = leaks.scan_text(text, ["the gate was closed"], ["0.9877"], path="big.csv", table_min_digits=None)
     assert [(h.kind, h.line) for h in hits] == [("phrase", 1235), ("phrase", 3000), ("number", 1235)]
     assert hits[2].text == "the gate was closed, 0.98765"
+    # the text is a table of numbers, so by default four digits are not enough there
+    assert [h.kind for h in leaks.scan_text(text, ["the gate was closed"], ["0.9877"])] == ["phrase", "phrase"]
 
 
 def test_float_first_look_never_hides_a_match():
@@ -295,3 +297,43 @@ def test_float_first_look_never_hides_a_match():
     for needle, written in cases:
         assert leaks.same_number(needle, written), (needle, written)
         assert leaks.scan_text(f"value {written} here", [], [needle]), (needle, written)
+
+
+# ---------------------------------------------------------------------------------------------
+# tables of numbers
+
+def _table_text(n_rows=120):
+    import random
+    rng = random.Random(1)
+    return "\n".join(",".join(f"{rng.uniform(0, 3):.6f}" for _ in range(5)) for _ in range(n_rows))
+
+
+def test_a_table_of_numbers_needs_seven_digits(tmp_path):
+    table = _table_text()
+    assert leaks.count_numbers(table) > leaks.TABLE_NUMBERS
+    # a four-digit number: the table holds some value that rounds to it, by chance
+    some_value = table.split("\n")[7].split(",")[2]            # for example 1.234567
+    rounded = f"{float(some_value):.3f}"
+    assert leaks.same_number(rounded, some_value)
+    (tmp_path / "data.csv").write_text(table + "\n")
+    (tmp_path / "notes.md").write_text(f"The fit gave {rounded} on the held-out flies.\n")
+    hits = leaks.scan_tree(tmp_path, [], [rounded])
+    assert [h.path for h in hits] == ["notes.md"]                # found in prose, not counted in the table
+    # the same value at full precision is found in the table too: a copied result table does not hide
+    hits = leaks.scan_tree(tmp_path, [], [some_value])
+    assert sorted(h.path for h in hits) == ["data.csv", "notes.md"]
+    # with one rule for every file, the table matches the short number as well
+    hits = leaks.scan_tree(tmp_path, [], [rounded], table_min_digits=None)
+    assert "data.csv" in {h.path for h in hits}
+    # a short file of numbers is not a table
+    (tmp_path / "small.csv").write_text("a,b\n" + some_value + ",2.5\n")
+    assert "small.csv" in {h.path for h in leaks.scan_tree(tmp_path, [], [rounded])}
+
+
+def test_stats_tell_binary_from_large(tmp_path):
+    (tmp_path / "a.txt").write_text("hello")
+    (tmp_path / "b.bin").write_bytes(b"\x00\x01\x02")
+    (tmp_path / "c.txt").write_text("x" * 5000)
+    stats = {}
+    leaks.scan_tree(tmp_path, ["hello"], [], stats=stats, max_bytes=1000)
+    assert (stats["files"], stats["skipped_binary"], stats["skipped_large"], stats["skipped_binary_or_large"]) == (1, 1, 1, 2)

@@ -7,7 +7,10 @@ Four checks, all without a model call:
 - **Number scan.** Does a file hold one of the answer's numbers? Only numbers with at least four
   significant digits count, because short numbers turn up by chance. A file's number matches when
   it is the answer's number, or the same value written with more or fewer decimals, as long as the
-  shorter of the two still has four digits.
+  shorter of the two still has four digits. In a table of numbers (a file with more than 300
+  different numbers) a match needs seven digits, because such a table holds almost any
+  four-digit value by chance. So a copied result table is found there, and a single rounded
+  value hidden among thousands of others is not.
 - **Canary strings.** A canary is a string that occurs nowhere else. Held-back files carry one. If
   it turns up in the agent's files or in a transcript, a held-back file got out.
 - **Transcript scan.** Did the agent touch a forbidden path, run a network command or see a canary?
@@ -38,6 +41,13 @@ from typing import Any, Iterable, Iterator, Sequence
 
 #: A number needs this many significant digits before the number scan looks for it.
 MIN_DIGITS = 4
+
+#: A file with more than this many different numbers is a table of numbers.
+TABLE_NUMBERS = 300
+
+#: In a table of numbers a match needs this many digits, because a table of some thousand values
+#: holds almost any four-digit number by chance.
+TABLE_MIN_DIGITS = 7
 
 #: Files larger than this are not read by ``scan_tree``. They are counted in ``stats``.
 MAX_BYTES = 20_000_000
@@ -367,17 +377,37 @@ class _NumberTable:
         return None
 
 
-def _number_hits(path: str, text: str, table: _NumberTable, source_lines: "list[str] | None" = None) -> list[Hit]:
+def count_numbers(text: str, min_digits: int = MIN_DIGITS) -> int:
+    """How many different numbers with ``min_digits`` or more digit characters ``text`` holds."""
+    return sum(1 for token in set(_NUMBER.findall(text)) if sum(ch.isdigit() for ch in token) >= min_digits)
+
+
+def _number_matches(text: str, table: _NumberTable, strict: "_NumberTable | None", table_numbers: int) -> dict:
+    """``{number as written in the text: the listed number it matches}``.
+
+    Each distinct number of the text is checked once. If the text is a table of numbers (more
+    than ``table_numbers`` different ones), ``strict`` is used in place of ``table``.
+    """
     if not table:
-        return []
-    # each distinct number of the file is checked once, and the text is searched again only for those that match
+        return {}
+    tokens = set(_NUMBER.findall(text))
+    grouped = set(_GROUPED.findall(text))
+    use = table
+    if strict is not None and len(tokens) > table_numbers:
+        long_enough = sum(1 for token in tokens if len(token) > table.min_digits and sum(ch.isdigit() for ch in token) >= table.min_digits)
+        if long_enough > table_numbers:
+            use = strict
     wanted: dict[str, _Number] = {}
-    for pattern in (_NUMBER, _GROUPED):
-        for token in set(pattern.findall(text)):
-            if token not in wanted:
-                needle = table.match(token)
-                if needle is not None:
-                    wanted[token] = needle
+    for token in tokens | grouped:
+        needle = use.match(token)
+        if needle is not None:
+            wanted[token] = needle
+    return wanted
+
+
+def _number_hits(path: str, text: str, table: _NumberTable, source_lines: "list[str] | None" = None,
+                 strict: "_NumberTable | None" = None, table_numbers: int = TABLE_NUMBERS) -> list[Hit]:
+    wanted = _number_matches(text, table, strict, table_numbers)
     if not wanted:
         return []
     starts = _line_starts(text)
@@ -453,22 +483,27 @@ def _line_text(source_lines: list[str], number: int) -> str:
     return _cut(source_lines[number - 1]) if 0 < number <= len(source_lines) else ""
 
 
+def _read(path: "str | os.PathLike", max_bytes: int) -> "tuple[str | None, str]":
+    """(text, "") for a text file, or (None, why): "large", "binary" or "unreadable"."""
+    try:
+        if os.path.getsize(path) > max_bytes:
+            return None, "large"
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None, "unreadable"
+    if b"\0" in data[:8192]:
+        return None, "binary"
+    return data.decode("utf-8", errors="replace"), ""
+
+
 def read_text(path: "str | os.PathLike", max_bytes: int = MAX_BYTES) -> "str | None":
     """The text of a file, or None if it is binary, too large or cannot be read.
 
     A file is taken as binary when its first 8192 bytes hold a zero byte. Bytes that are not
     UTF-8 are replaced, so a text file in another encoding is still scanned.
     """
-    try:
-        if os.path.getsize(path) > max_bytes:
-            return None
-        with open(path, "rb") as fh:
-            data = fh.read()
-    except OSError:
-        return None
-    if b"\0" in data[:8192]:
-        return None
-    return data.decode("utf-8", errors="replace")
+    return _read(path, max_bytes)[0]
 
 
 def iter_text_files(root: "str | os.PathLike", skip_dirs: Sequence[str] = (".git",), max_bytes: int = MAX_BYTES,
@@ -480,17 +515,23 @@ def iter_text_files(root: "str | os.PathLike", skip_dirs: Sequence[str] = (".git
     """
     root = os.fspath(root)
     if stats is not None:
-        for key in ("files", "bytes", "skipped_binary_or_large", "skipped_links"):
+        for key in ("files", "bytes", "skipped_binary", "skipped_large", "skipped_binary_or_large", "skipped_links"):
             stats.setdefault(key, 0)
+
+    def skipped(why: str) -> None:
+        if stats is not None:
+            stats["skipped_large" if why == "large" else "skipped_binary"] += 1
+            stats["skipped_binary_or_large"] += 1
+
     if os.path.isfile(root):
-        text = read_text(root, max_bytes)
+        text, why = _read(root, max_bytes)
         if text is not None:
             if stats is not None:
                 stats["files"] += 1
                 stats["bytes"] += len(text)
             yield os.path.basename(root), text
-        elif stats is not None:
-            stats["skipped_binary_or_large"] += 1
+        else:
+            skipped(why)
         return
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
@@ -501,10 +542,9 @@ def iter_text_files(root: "str | os.PathLike", skip_dirs: Sequence[str] = (".git
                 if stats is not None:
                     stats["skipped_links"] += 1
                 continue
-            text = read_text(full, max_bytes)
+            text, why = _read(full, max_bytes)
             if text is None:
-                if stats is not None:
-                    stats["skipped_binary_or_large"] += 1
+                skipped(why)
                 continue
             if stats is not None:
                 stats["files"] += 1
@@ -512,7 +552,8 @@ def iter_text_files(root: "str | os.PathLike", skip_dirs: Sequence[str] = (".git
             yield rel, text
 
 
-def _allowed(hit: Hit, allow: Sequence[Any]) -> bool:
+def allowed(hit: Hit, allow: Sequence[Any]) -> bool:
+    """True if one of the ``allow`` rules of :func:`scan_tree` accepts ``hit``."""
     if hit.kind == "canary":  # a canary in the agent's files is never acceptable
         return False
     for rule in allow:
@@ -545,9 +586,16 @@ class Scanner:
     """
 
     def __init__(self, phrases: Iterable[str] = (), numbers: Iterable["str | int | float"] = (),
-                 canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS):
+                 canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS, *,
+                 table_numbers: int = TABLE_NUMBERS, table_min_digits: "int | None" = TABLE_MIN_DIGITS):
+        numbers = list(numbers)
         self.phrases = _PhraseTable(phrases)
         self.numbers = _NumberTable(numbers, min_digits)
+        self.table_numbers = table_numbers
+        #: the numbers that are looked for in a table of numbers; None applies one rule to every file
+        self.numbers_in_tables = None
+        if table_min_digits is not None and table_min_digits > min_digits:
+            self.numbers_in_tables = _NumberTable(numbers, table_min_digits)
         self.canaries = [c for c in dict.fromkeys(canaries) if c]
         self.n_phrases = sum(len(v) for v in self.phrases.by_length.values())
         self.n_numbers = self.numbers.count
@@ -555,7 +603,7 @@ class Scanner:
     def scan(self, text: str, path: str = "") -> list[Hit]:
         """Every hit in ``text``. ``path`` is only written into the hits."""
         hits = _phrase_hits(path, text, self.phrases)
-        hits += _number_hits(path, text, self.numbers)
+        hits += _number_hits(path, text, self.numbers, strict=self.numbers_in_tables, table_numbers=self.table_numbers)
         hits += _canary_hits(path, text, self.canaries)
         return hits
 
@@ -567,23 +615,20 @@ class Scanner:
             toks = _WORD.findall(text.translate(_APOSTROPHES).casefold())
             if _phrase_spans(toks, self.phrases):
                 return True
-        if self.numbers:
-            for pattern in (_NUMBER, _GROUPED):
-                for token in set(pattern.findall(text)):
-                    if self.numbers.match(token) is not None:
-                        return True
-        return False
+        return bool(_number_matches(text, self.numbers, self.numbers_in_tables, self.table_numbers))
 
 
 def scan_text(text: str, phrases: Iterable[str] = (), numbers: Iterable["str | int | float"] = (), *,
-              canaries: Iterable[str] = (), path: str = "", min_digits: int = MIN_DIGITS) -> list[Hit]:
+              canaries: Iterable[str] = (), path: str = "", min_digits: int = MIN_DIGITS,
+              table_min_digits: "int | None" = TABLE_MIN_DIGITS) -> list[Hit]:
     """Scan one text, for example a task statement, as :func:`scan_tree` scans a file."""
-    return Scanner(phrases, numbers, canaries, min_digits).scan(text, path)
+    return Scanner(phrases, numbers, canaries, min_digits, table_min_digits=table_min_digits).scan(text, path)
 
 
 def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterable["str | int | float"],
               allow: Sequence[Any] = (), *, canaries: Iterable[str] = (), min_digits: int = MIN_DIGITS,
-              skip_dirs: Sequence[str] = (".git",), max_bytes: int = MAX_BYTES, stats: "dict | None" = None,
+              table_min_digits: "int | None" = TABLE_MIN_DIGITS, skip_dirs: Sequence[str] = (".git",),
+              max_bytes: int = MAX_BYTES, stats: "dict | None" = None,
               allowed_out: "list[Hit] | None" = None) -> list[Hit]:
     """Look for held-back phrases, numbers and canaries in every text file under ``root``.
 
@@ -591,7 +636,9 @@ def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterab
     into one hit for the whole stretch of shared wording, and ``Hit.count`` says how many of the
     phrases it covers. ``numbers`` are compared as values (:func:`same_number`), and those with
     fewer than ``min_digits`` significant digits are not looked for (:func:`distinctive` lists the
-    ones that are). ``canaries`` are compared as exact strings.
+    ones that are). In a file with more than :data:`TABLE_NUMBERS` different numbers a match needs
+    ``table_min_digits`` digits (None applies ``min_digits`` everywhere). ``canaries`` are
+    compared as exact strings.
 
     ``allow`` holds what a person has read and accepted. Each rule is a path pattern as in
     ``fnmatch`` ("docs/*.md", every hit in such a file is accepted), or a pair of a path pattern
@@ -599,12 +646,13 @@ def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterab
     the result and added to ``allowed_out`` if a list is given. A canary hit is never accepted.
 
     Binary files, files over ``max_bytes`` and links are not read. ``stats``, if a dict is given,
-    is filled with ``files``, ``bytes``, ``skipped_binary_or_large``, ``skipped_links``,
-    ``phrases`` and ``numbers`` (how many were looked for).
+    is filled with ``files``, ``bytes``, ``skipped_binary``, ``skipped_large``,
+    ``skipped_binary_or_large`` (their sum), ``skipped_links``, ``phrases`` and ``numbers`` (how
+    many were looked for).
 
     The hits come back in order of path and line.
     """
-    scanner = Scanner(phrases, numbers, canaries, min_digits)
+    scanner = Scanner(phrases, numbers, canaries, min_digits, table_min_digits=table_min_digits)
     if stats is not None:
         stats["phrases"] = scanner.n_phrases
         stats["numbers"] = scanner.n_numbers
@@ -612,7 +660,7 @@ def scan_tree(root: "str | os.PathLike", phrases: Iterable[str], numbers: Iterab
     hits: list[Hit] = []
     for rel, text in iter_text_files(root, skip_dirs=skip_dirs, max_bytes=max_bytes, stats=stats):
         for hit in scanner.scan(text, rel):
-            if _allowed(hit, rules):
+            if allowed(hit, rules):
                 if allowed_out is not None:
                     allowed_out.append(hit)
             else:
