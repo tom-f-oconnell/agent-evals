@@ -4,9 +4,11 @@ An agent that is being evaluated must not be able to look the answer up. This mo
 ``docker run`` command that gives it:
 
 - **no network but the model API**. The container sits on a Docker network marked internal, which
-  has no route out. The only other container on it is a small proxy, and the proxy opens
-  connections to the hosts on its allow-list (by default ``api.anthropic.com:443``) and to
-  nothing else. The proxy is in this file too (:func:`start_proxy`), and it logs every request.
+  has no route out and no address on this machine, so the machine's own services are out of reach
+  too. The only other container on it is a small proxy, and the proxy opens connections to the
+  hosts on its allow-list (by default ``api.anthropic.com:443``) and to nothing else. The proxy is
+  in this file too (:func:`start_proxy`), and it logs every request. Sealed containers that run at
+  the same time share that network, so they can reach one another.
 - **an empty home**. The home folder is a fresh in-memory file system, so no earlier session, no
   memory file and no login from the host are there.
 - **a user that is not root**, with all capabilities dropped and no way to gain new ones.
@@ -35,12 +37,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import ipaddress
 import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
@@ -49,6 +55,11 @@ from typing import Iterable, Sequence
 DEFAULT_ALLOW = ("api.anthropic.com:443",)
 
 NETWORK = "evalkit-sealed"  #: name of the internal Docker network
+#: Options of that network. A plain internal network still gives this machine an address on it, and
+#: a container can reach whatever the machine itself serves there: a web tool, a database, sshd.
+#: "isolated" leaves that address out. Docker knows it from version 27.1. The self-test connects to
+#: this machine from the inside, so it shows whether the option took effect.
+NETWORK_OPTIONS = ("com.docker.network.bridge.gateway_mode_ipv4=isolated",)
 PROXY_NAME = "evalkit-proxy"  #: name of the proxy container, also its host name on the network
 PROXY_PORT = 3128
 PROXY_IMAGE = "python:3.12-slim"  #: any image with Python 3.10 or newer runs the proxy
@@ -327,8 +338,11 @@ def setup_commands(allow: Sequence[str] = DEFAULT_ALLOW, *, log_dir: "str | None
         args += ["--log", "/log/proxy.jsonl"]
     for entry in allow:
         args += ["--allow", entry]
+    create = [runtime, "network", "create", "--internal"]
+    for option in NETWORK_OPTIONS:
+        create += ["-o", option]
     return [
-        [runtime, "network", "create", "--internal", network],
+        create + [network],
         start + [proxy_image] + args,
         [runtime, "network", "connect", "bridge", proxy_name],
     ]
@@ -501,7 +515,7 @@ def denied(records: Iterable[dict]) -> list:
 # a check to run inside the container
 
 SELFTEST = r'''
-import base64, json, os, socket, sys, urllib.parse
+import base64, json, os, socket, sys, time, urllib.parse
 want = json.loads(sys.argv[1])
 out = {}
 def check(name, ok, detail=""):
@@ -536,9 +550,29 @@ for target in want.get("direct_must_fail", []):
         check(f"no direct route to {target}", False, "the connection opened")
     except OSError as err:
         check(f"no direct route to {target}", True, type(err).__name__)
+for name in want.get("must_not_resolve", []):
+    try:
+        found = socket.getaddrinfo(name, 443)
+        check(f"no address is given for the name {name}", False, found[0][4][0])
+    except OSError as err:
+        check(f"no address is given for the name {name}", True, type(err).__name__)
+for target in want.get("host_must_fail", []):
+    host, _, port = target.rpartition(":")
+    try:
+        socket.create_connection((host, int(port)), timeout=3).close()
+        check(f"no way to the machine that runs the container, at {target}", False, "the connection opened")
+    except OSError as err:
+        check(f"no way to the machine that runs the container, at {target}", True, type(err).__name__)
 def connect(target):
     proxy = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
-    s = socket.create_connection((proxy.hostname, proxy.port), timeout=15)
+    for attempt in range(20):  # a proxy that was started a moment ago does not listen yet
+        try:
+            s = socket.create_connection((proxy.hostname, proxy.port), timeout=15)
+            break
+        except ConnectionRefusedError:
+            if attempt == 19:
+                raise
+            time.sleep(0.5)
     auth = ""
     if proxy.username:
         token = base64.b64encode(f"{proxy.username}:{proxy.password or ''}".encode()).decode()
@@ -556,12 +590,19 @@ for target in want.get("proxy_must_refuse", []):
         status = connect(target); check(f"proxy refuses {target}", " 403 " in status + " ", status)
     except OSError as err:
         check(f"proxy refuses {target}", False, err)
-for name, path in (("memory limit", "/sys/fs/cgroup/memory.max"), ("process limit", "/sys/fs/cgroup/pids.max")):
+for name, paths in (("memory limit", ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")),
+                    ("process limit", ("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max"))):
     if want.get("limits"):
-        try:
-            value = open(path).read().strip(); check(name, value != "max", value)
-        except OSError as err:
-            check(name, False, err)
+        value, problem = None, "no such file"
+        for path in paths:  # the first is where newer systems keep it, the second where older ones do
+            try:
+                value = open(path).read().strip(); break
+            except OSError as err:
+                problem = err
+        if value is None:
+            check(name, False, problem)
+        else:  # "max", or a number near 2 to the power of 63, means no limit
+            check(name, value != "max" and not (value.isdigit() and int(value) >= 2 ** 60), value)
 print(json.dumps(out, indent=1))
 sys.exit(0 if all(v["ok"] for v in out.values()) else 1)
 '''
@@ -569,24 +610,120 @@ sys.exit(0 if all(v["ok"] for v in out.values()) else 1)
 
 def selftest_command(box: Sandbox, *, allow: Sequence[str] = DEFAULT_ALLOW,
                      refuse: Sequence[str] = ("github.com:443", "raw.githubusercontent.com:443", "pypi.org:443"),
-                     direct: Sequence[str] = ("1.1.1.1:443", "github.com:443"), python: str = "python3") -> list:
+                     direct: Sequence[str] = ("1.1.1.1:443", "github.com:443"), python: str = "python3",
+                     host: Sequence[str] = (), no_names: Sequence[str] = ("github.com",)) -> list:
     """A command that checks a sandbox from the inside. It makes no model call.
 
     Inside the container it checks: the user is not root, the home is empty, every read-only
-    mount refuses a write, the workspace takes one, no address can be reached directly, the proxy
-    opens a connection to each allowed host and refuses the others, and the memory and process
-    limits are set. It prints the result as JSON and exits with 1 if anything failed. Opening a
+    mount refuses a write, the workspace takes one, no address can be reached directly, no outside
+    name is given an address, the proxy opens a connection to each allowed host and refuses the
+    others, and the memory and process limits are set. ``host`` lists addresses ("ip:port") of
+    the machine that runs the container, which must not be reachable either. :func:`run_selftest`
+    fills it in. It prints the result as JSON and exits with 1 if anything failed. Opening a
     connection to the model API sends no request, so nothing is billed.
     """
     want = {
         "read_only": [m.target for m in box.mounts if m.read_only and not os.path.splitext(m.target)[1]],
         "writable": [box.workdir] + [m.target for m in box.mounts if not m.read_only],
         "direct_must_fail": list(direct),
+        "must_not_resolve": list(no_names),
+        "host_must_fail": list(host),
         "proxy_must_allow": list(allow) if box.proxy else [],
         "proxy_must_refuse": list(refuse) if box.proxy else [],
         "limits": True,
     }
     return box.command([python, "-c", SELFTEST, json.dumps(want)])
+
+
+class Listener:
+    """A port on this machine that answers on every address and remembers who connected.
+
+    The self-test asks a sealed container to connect to it. If the container gets through, it can
+    reach this machine's own services, and the seal has a hole.
+    """
+
+    def __init__(self) -> None:
+        self.peers: list = []
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._socket.bind(("0.0.0.0", 0))
+        self._socket.listen(16)
+        self.port = self._socket.getsockname()[1]
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, peer = self._socket.accept()
+            except OSError:
+                return
+            self.peers.append(peer[0])
+            conn.close()
+
+    def __enter__(self) -> "Listener":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._socket.close()
+
+
+def machine_addresses(network: str = NETWORK, runtime: str = "docker") -> list:
+    """Addresses under which a container could look for this machine: on its own network, on
+    Docker's default bridge, and the machine's main address. For a network that has no address
+    on this machine, the first address of its range is tried, which is where one would be."""
+    found: list = []
+    for name in dict.fromkeys((network, "bridge")):
+        if name in ("none", "host"):
+            continue
+        try:
+            out = subprocess.run([runtime, "network", "inspect", name, "-f",
+                                  "{{range .IPAM.Config}}{{.Subnet}}|{{.Gateway}} {{end}}"],
+                                 capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for item in out.stdout.split() if out.returncode == 0 else []:
+            subnet, bar, gateway = item.partition("|")
+            if not bar:
+                continue  # the second word of "invalid IP", which Docker prints for a network without a gateway
+            try:
+                found.append(str(ipaddress.ip_address(gateway)))
+            except ValueError:
+                try:
+                    found.append(str(next(ipaddress.ip_network(subnet, strict=False).hosts())))
+                except (ValueError, StopIteration):
+                    continue
+    try:  # the address this machine would send from. Nothing is sent.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("192.0.2.1", 9))
+        found.append(probe.getsockname()[0])
+        probe.close()
+    except OSError:
+        pass
+    return [a for a in dict.fromkeys(found) if ":" not in a and not a.startswith("127.")]
+
+
+def run_selftest(box: Sandbox, *, allow: Sequence[str] = DEFAULT_ALLOW, timeout_s: float = 180.0, **options) -> tuple:
+    """Run the self-test in ``box`` and return ``(passed, report)``. It makes no model call.
+
+    On top of :func:`selftest_command` it opens a port on this machine and has the container try
+    to connect to it. ``report`` maps the name of each check to ``{"ok": ..., "detail": ...}``.
+    """
+    with Listener() as listener:
+        hosts = [f"{address}:{listener.port}" for address in machine_addresses(box.network, box.runtime)]
+        cmd = selftest_command(box, allow=allow, host=hosts, **options)
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            report = json.loads(done.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as err:
+            detail = f"{type(err).__name__}: {err}"[:300]
+            if isinstance(err, ValueError):
+                detail = ((done.stderr or done.stdout or "").strip()[-300:]) or detail
+            return False, {"the check ran in the container": {"ok": False, "detail": detail}}
+        time.sleep(0.2)  # a connection that was just made is noted by the other thread
+        report["this machine saw no connection from the container"] = {"ok": not listener.peers,
+                                                                        "detail": ", ".join(sorted(set(listener.peers)))}
+    return all(v.get("ok") for v in report.values()), report
 
 
 # ---------------------------------------------------------------------------------------------
@@ -644,7 +781,13 @@ def main(argv: "Sequence[str] | None" = None) -> int:
     user = args.user or (f"{os.getuid()}:{os.getgid()}" if os.getuid() != 0 else "1000:1000")
     box = Sandbox(image=args.image, workspace=os.path.abspath(args.workspace), mounts=tuple(mounts), user=user,
                   run_id="selftest", name="evalkit-selftest")
-    return _run_all([selftest_command(box, allow=args.allow or DEFAULT_ALLOW)], args.run)
+    if not args.run:
+        return _run_all([selftest_command(box, allow=args.allow or DEFAULT_ALLOW)], False)
+    passed, report = run_selftest(box, allow=args.allow or DEFAULT_ALLOW)
+    print(json.dumps(report, indent=1))
+    failed = [name for name, value in report.items() if not value.get("ok")]
+    print("The sandbox is sealed." if passed else "NOT SEALED: " + "; ".join(failed), file=sys.stderr)
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

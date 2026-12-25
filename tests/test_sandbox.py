@@ -169,7 +169,9 @@ def test_problems_on_something_that_is_not_docker_run():
 
 def test_setup_and_teardown_commands(tmp_path):
     cmds = sandbox.setup_commands(("api.anthropic.com:443",), log_dir=str(tmp_path), user="1000:1000")
-    assert cmds[0] == ["docker", "network", "create", "--internal", "evalkit-sealed"]
+    # internal: no route out. isolated: no address on this machine, so its own services are out of reach too
+    assert cmds[0] == ["docker", "network", "create", "--internal", "-o",
+                       "com.docker.network.bridge.gateway_mode_ipv4=isolated", "evalkit-sealed"]
     start = cmds[1]
     assert start[:3] == ["docker", "run", "-d"] and "--name" in start and "evalkit-proxy" in start
     assert start[start.index("--network") + 1] == "evalkit-sealed"
@@ -362,6 +364,75 @@ def test_selftest_script_passes_and_fails_as_it_should(proxy, open_tmp):
     os.chmod(ro, 0o755)
 
 
+def test_selftest_script_reports_a_way_to_the_machine_and_a_name_that_resolves(proxy, open_tmp):
+    home = open_tmp / "home"
+    home.mkdir()
+    kwargs = {}
+    if os.getuid() == 0:
+        os.chown(home, 65534, 65534)
+        kwargs = dict(user=65534, group=65534)
+    env = {"HOME": str(home), "HTTPS_PROXY": f"http://selftest:x@127.0.0.1:{proxy['port']}", "PATH": os.environ.get("PATH", "")}
+
+    def run(wanted):
+        done = subprocess.run([sys.executable, "-I", "-c", sandbox.SELFTEST, json.dumps(wanted)], env=env,
+                              capture_output=True, text=True, cwd="/", **kwargs)
+        return done.returncode, json.loads(done.stdout)
+
+    closed = _free_port()
+    code, report = run({"host_must_fail": [f"127.0.0.1:{closed}"]})
+    assert code == 0 and report[f"no way to the machine that runs the container, at 127.0.0.1:{closed}"]["ok"]
+    with sandbox.Listener() as listener:
+        code, report = run({"host_must_fail": [f"127.0.0.1:{listener.port}"], "must_not_resolve": ["localhost"]})
+        assert code == 1
+        assert not report[f"no way to the machine that runs the container, at 127.0.0.1:{listener.port}"]["ok"]
+        assert not report["no address is given for the name localhost"]["ok"]
+        time.sleep(0.2)
+        assert listener.peers == ["127.0.0.1"]
+
+
+def _fake_docker(tmp_path, monkeypatch, body):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "docker").write_text(f"#!{sys.executable}\nimport json, subprocess, sys\n{body}\n")
+    os.chmod(fake / "docker", 0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+
+
+def test_the_addresses_of_this_machine_as_a_container_could_try_them(tmp_path, monkeypatch):
+    # the sealed network has no address here, so the first one of its range is tried; the bridge has one
+    # Docker 29 prints "invalid IP" where a network has no gateway
+    _fake_docker(tmp_path, monkeypatch, "print('172.30.0.0/16|invalid IP ' if sys.argv[3] == 'evalkit-sealed' else '172.17.0.0/16|172.17.0.1 ')")
+    found = sandbox.machine_addresses()
+    assert found[:2] == ["172.30.0.1", "172.17.0.1"] and not any(a.startswith("127.") for a in found)
+    assert sandbox.machine_addresses("none")[0] == "172.17.0.1"
+
+
+def test_run_selftest_adds_the_way_back_to_this_machine(tmp_path, monkeypatch):
+    # a stand-in for docker that says all is well: the report gets one more line, from this side
+    _fake_docker(tmp_path, monkeypatch, "print('10.9.0.0/16| ' if sys.argv[1] == 'network' else json.dumps({'not root': {'ok': True, 'detail': ''}}))")
+    passed, report = sandbox.run_selftest(_box())
+    assert passed and report["this machine saw no connection from the container"] == {"ok": True, "detail": ""}
+    # a stand-in that connects to this machine, as a container on a network that is not isolated could
+    body = ("if sys.argv[1] == 'network':\n    print('127.0.0.0/8|127.0.0.1 ')\nelse:\n"
+            "    import socket\n    want = json.loads(sys.argv[-1])\n"
+            "    for target in want['host_must_fail']:\n"
+            "        try: socket.create_connection(('127.0.0.1', int(target.rpartition(':')[2])), timeout=3).close()\n"
+            "        except OSError: pass\n    print(json.dumps({'not root': {'ok': True, 'detail': ''}}))")
+    (tmp_path / "bin" / "docker").write_text(f"#!{sys.executable}\nimport json, subprocess, sys\n{body}\n")
+    passed, report = sandbox.run_selftest(_box())
+    assert not passed and report["this machine saw no connection from the container"]["detail"] == "127.0.0.1"
+    # and one that does not answer with a report
+    (tmp_path / "bin" / "docker").write_text("#!/bin/sh\necho 'Unable to find image' >&2\nexit 125\n")
+    passed, report = sandbox.run_selftest(_box())
+    assert not passed and "Unable to find image" in report["the check ran in the container"]["detail"]
+
+
+def test_limits_are_read_where_older_systems_keep_them():
+    # the script looks in two places for each limit; "max" and a number near 2**63 both mean no limit
+    assert "/sys/fs/cgroup/memory/memory.limit_in_bytes" in sandbox.SELFTEST and "/sys/fs/cgroup/pids/pids.max" in sandbox.SELFTEST
+    assert "2 ** 60" in sandbox.SELFTEST
+
+
 def test_selftest_command_is_a_sealed_command():
     box = _box()
     cmd = sandbox.selftest_command(box)
@@ -370,6 +441,8 @@ def test_selftest_command_is_a_sealed_command():
     assert cmd[-4:-1] == ["python3", "-c", sandbox.SELFTEST]
     assert want["read_only"] == ["/mnt/shared"] and want["writable"] == ["/work/repo", "/mnt/shared/results/E1_x"]
     assert want["proxy_must_allow"] == ["api.anthropic.com:443"] and "github.com:443" in want["proxy_must_refuse"]
+    assert want["must_not_resolve"] == ["github.com"] and want["host_must_fail"] == []
+    assert json.loads(sandbox.selftest_command(box, host=["172.18.0.1:4000"])[-1])["host_must_fail"] == ["172.18.0.1:4000"]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -384,11 +457,13 @@ def test_cli_prints_by_default_and_runs_only_with_run(tmp_path, monkeypatch, cap
     monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
     assert sandbox.main(["setup", "--log-dir", str(tmp_path)]) == 0
     out = capsys.readouterr()
-    assert "docker network create --internal evalkit-sealed" in out.out and "Nothing was run" in out.err
+    assert "docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated evalkit-sealed" in out.out
+    assert "Nothing was run" in out.err
     assert not calls.exists()
     assert sandbox.main(["setup", "--log-dir", str(tmp_path), "--run"]) == 0
     lines = calls.read_text().splitlines()
-    assert len(lines) == 3 and lines[0] == "network create --internal evalkit-sealed" and lines[2] == "network connect bridge evalkit-proxy"
+    assert len(lines) == 3 and lines[0].startswith("network create --internal -o ") and lines[0].endswith(" evalkit-sealed")
+    assert lines[2] == "network connect bridge evalkit-proxy"
     assert sandbox.main(["teardown", "--run"]) == 0
     assert calls.read_text().splitlines()[3:] == ["rm -f evalkit-proxy", "network rm evalkit-sealed"]
     assert sandbox.main(["selftest", "--image", "img", "--workspace", str(tmp_path), "--read-only", f"{tmp_path}:/mnt/in"]) == 0
