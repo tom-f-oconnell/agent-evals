@@ -71,10 +71,13 @@ report.model_table(records) -> str; report.comparisons(records, pairs) -> str
   - `--bare` leaves only three built-in tools: Bash, Edit and Read. `--tools Grep,Glob,Read` then gives Read alone.
     It also signs in with an API key only, so it can not run on a Claude plan.
   - Without `--bare`, a plain `-p` run reads the user's `CLAUDE.md`, the folder's and its parents', the auto-memory
-    folder, and runs hooks from the user's settings. `--setting-sources "" --disable-slash-commands
-    --no-session-persistence --strict-mcp-config` with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment kept all
-    of them out, and Grep, Glob and an MCP server given with `--mcp-config` worked. `--safe-mode` also drops that MCP
-    server.
+    folder, and runs hooks from the user's settings. Its Read, Grep and Glob open any file on the machine, by a full
+    path or by `..`, so an agent that is only allowed those three can still read a held-back file.
+  - `--restricted` kept all of that out by itself and refused every read outside the working folder (the refusals are
+    in the last line's `permission_denials`). The search work passes `--restricted --setting-sources ""
+    --disable-slash-commands --no-session-persistence --strict-mcp-config` with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in
+    the environment. Grep, Glob and an MCP server given with `--mcp-config` work with these. `--safe-mode` drops that
+    MCP server.
   - The first line of a transcript (`system`, `init`) lists the tools the session really had, the MCP servers with
     their state, and `apiKeySource`. With `--json-schema` the reply is in the last line as `structured_output`, and no
     text message holds it.
