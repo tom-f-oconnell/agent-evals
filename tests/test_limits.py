@@ -1,0 +1,87 @@
+import json
+import os
+
+import pytest
+
+from evalkit import agents, limits
+
+DATA = os.path.join(os.path.dirname(__file__), "data")
+
+
+def test_a_five_hour_limit_in_the_middle_of_a_run():
+    """The file is what Claude Code 2.1.358 wrote when a stand-in for the model answered as at a limit."""
+    t = agents.read_claude_transcript(os.path.join(DATA, "limit_five_hour.jsonl"))
+    assert (t.status, t.stop) == ("limited", "five_hour")
+    assert t.limit.scope == "all" and t.limit.resets_at > 1.7e9
+    assert t.limit.used == {"five_hour": 0.12, "seven_day": 0.34}
+    cost, unpriced = agents.transcript_cost_usd(t)
+    assert cost > 0 and unpriced == []  # what it used before the limit is still known
+
+
+def test_the_limit_of_one_model():
+    t = agents.read_claude_transcript(os.path.join(DATA, "limit_fable.jsonl"))
+    assert t.status == "limited" and t.limit.scope == "model" and "Fable limit" in t.limit.text
+
+
+def test_a_run_that_was_not_limited():
+    t = agents.read_claude_transcript(os.path.join(DATA, "plan_ok.jsonl"))
+    assert t.status == "ok" and not t.limit.hit and t.limit.used["seven_day"] == 0.34
+
+
+def write(path, *events):
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    return path
+
+
+def test_a_rejection_that_the_run_got_past_is_not_a_hit(tmp_path):
+    event = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"}}
+    path = write(tmp_path / "t", event, {"type": "result", "subtype": "success", "is_error": False, "result": "done"})
+    assert not limits.read(path).hit
+
+
+def test_requests_that_came_too_fast_are_an_error_and_not_a_limit(tmp_path):
+    path = write(tmp_path / "t", {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+                                  "result": "API Error: 429 too many requests"})
+    assert not limits.read(path).hit
+    assert agents.read_claude_transcript(path).status == "error"
+
+
+def test_an_answer_that_talks_about_limits_is_not_a_limit(tmp_path):
+    path = write(tmp_path / "t", {"type": "result", "subtype": "success", "is_error": False,
+                                  "result": "The page says: You've hit your weekly limit."})
+    assert not limits.read(path).hit
+
+
+def test_paid_usage_is_seen(tmp_path):
+    path = write(tmp_path / "t", {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": True}})
+    assert limits.read(path).paid_usage
+
+
+def test_a_missing_file_is_an_empty_state(tmp_path):
+    assert not limits.read(tmp_path / "none").hit
+
+
+@pytest.mark.parametrize("name", limits.BILLING_VARIABLES)
+def test_a_plan_run_is_refused_when_something_else_would_pay(name):
+    good = {limits.PLAN_TOKEN: "x" * 30}
+    assert limits.check_plan_environment(good) == []
+    problems = limits.check_plan_environment({**good, name: "something"})
+    assert len(problems) == 1 and name in problems[0] and "something" not in problems[0]
+
+
+def test_a_plan_run_needs_a_token():
+    assert "setup-token" in limits.check_plan_environment({})[0]
+
+
+def test_scrub_takes_tokens_out(tmp_path):
+    token = "sk-ant-oat01-" + "A1b2C3d4" * 8
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "log.txt").write_text(f"env: {token}\nrest")
+    (tmp_path / "b.txt").write_text("nothing here, sk-ant- is only a prefix")
+    other = tmp_path / "c.bin"
+    other.write_bytes(b"\xff\x00 plain-secret-value-123456 \xff")
+    found = limits.scrub([tmp_path], "plain-secret-value-123456")
+    assert sorted(os.path.basename(p) for p in found) == ["c.bin", "log.txt"]
+    assert token not in (tmp_path / "a" / "log.txt").read_text() and "rest" in (tmp_path / "a" / "log.txt").read_text()
+    assert b"plain-secret" not in other.read_bytes()
+    assert limits.scrub([tmp_path], token) == []

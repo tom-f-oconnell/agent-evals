@@ -37,7 +37,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping, TextIO
 
-from . import pricing, records
+from . import limits, pricing, records
 from .records import RunRecord
 
 try:
@@ -271,6 +271,7 @@ class Transcript:
     last_tool: str | None = None
     denials: int = 0  #: tool calls that were refused permission
     bad_lines: int = 0  #: lines that were not JSON objects
+    limit: limits.LimitState = field(default_factory=limits.LimitState)  #: the plan's usage limits, as this run saw them
 
 
 _EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -333,7 +334,7 @@ def read_claude_transcript(path: str | os.PathLike) -> Transcript:
                         t.tool_uses[name] = t.tool_uses.get(name, 0) + 1
                         t.last_tool = name
                 usage = message.get("usage")
-                if isinstance(usage, dict):
+                if isinstance(usage, dict) and message.get("model") != "<synthetic>":  # written by the program, not a model
                     mid = message.get("id") or f"line-{len(order)}"
                     tokens = records.tokens_from_usage(usage)
                     if mid not in by_message:
@@ -376,7 +377,10 @@ def read_claude_transcript(path: str | os.PathLike) -> Transcript:
     t.tokens = records.add_tokens(*t.model_usage.values()) if t.model_usage else records.token_counts()
 
     t.ended_with_question = _ends_with_question(t.final_text)
-    if not t.found_result:
+    t.limit = limits.read(path)
+    if t.limit.hit:  # the plan's usage limit ended the run, which says nothing about the model
+        t.status, t.stop = "limited", t.limit.kind or "usage limit"
+    elif not t.found_result:
         t.status, t.stop = "error", "no result line"
     elif t.subtype == "success" and not t.is_error:
         edited = any(t.tool_uses.get(name) for name in _EDIT_TOOLS)
@@ -683,6 +687,8 @@ def _run_claude(agent: Any, prompt: str, workdir: str, model: str, effort: str |
             "model_usage": t.model_usage, "tool_uses": t.tool_uses, "denials": t.denials,
             "ended_with_question": t.ended_with_question, "session_id": t.session_id,
         })
+        if t.limit.hit or t.limit.used:
+            extra["plan_limit"] = t.limit.to_dict()
         if unpriced:
             extra["unpriced_models"] = unpriced
         if status != "ok" and stderr_tail.strip():

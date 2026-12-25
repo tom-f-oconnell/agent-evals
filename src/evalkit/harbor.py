@@ -397,6 +397,10 @@ def read_trial(folder: str | os.PathLike, *, eval: str, setup: str = "") -> RunR
         extra["reward_out_of_range"] = reward
         reward = None
     status, stop = _status(result, transcript)
+    if transcript is not None and (transcript.limit.hit or transcript.limit.used):
+        extra["plan_limit"] = transcript.limit.to_dict()
+    if status == "limited":
+        reward = None  # a run that the plan's usage limit cut short is not a failure of the model
     exc = result.get("exception_info") or None
     if exc:
         extra["exception"] = {"type": exc.get("exception_type"), "message": str(exc.get("exception_message") or "")[:500]}

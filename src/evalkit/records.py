@@ -34,7 +34,8 @@ EVALS = ("bugfix", "replay", "search")
 #: budget  it hit the spend cap
 #: error   the agent or the harness failed
 #: asked   the agent stopped to ask a question that nobody was there to answer
-STATUSES = ("ok", "timeout", "budget", "error", "asked")
+#: limited the usage limit of a Claude plan cut it short, so it has to be run again and gets no reward
+STATUSES = ("ok", "timeout", "budget", "error", "asked", "limited")
 
 #: Every record has these four token counts. ``input`` is input that was not
 #: read from or written to the cache, ``cache_write`` is all input written to
