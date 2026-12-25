@@ -132,3 +132,21 @@ report.model_table(records) -> str; report.comparisons(records, pairs) -> str
 - Not run yet: any real container. The command builder, the check and the proxy (on loopback) are tested.
 - The private repository's `replay/run.py` takes its session flags from `search/headless.py` and leaves out
   `--restricted`, because a replay agent must read the sibling repositories beside its working folder.
+
+## Runs on a Claude plan: limits, the queue and the stand-in
+
+A Claude plan has usage limits where an API key has a bill, so runs on a plan need three things more.
+
+- **`limits`** reads what Claude Code's output says about the plan: the share of the five hours and of the week that is
+  used, and whether a limit cut the session short. `check_plan_environment` refuses to start when a variable is set that
+  would bill an account instead. `scrub` takes the sign-in token out of every file a run left, and says where it was.
+- **`queue`** works through a list of runs. Models and tasks are interleaved, so a set that is cut short is still
+  balanced. When a limit is reached, it waits for the reset, and goes on with models that a limit of one model does not
+  touch. A run that a limit cut short has the status `limited`. It gets no score and is made again. A run that failed for a
+  reason outside the model is tried again a set number of times.
+- **`standin`** answers like the model API with a script, so that a harness can be tried with the real `claude` program
+  and without a model.
+
+An agent can read the token if it looks for it. Claude Code keeps it out of the shell it gives the model, but the process
+that holds it can be read through `/proc`. This was tried in a container with version 2.1.358. So use a token made for the
+runs, block every address but the model's, and take the token out of what the runs leave behind.
