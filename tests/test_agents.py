@@ -224,6 +224,23 @@ def test_a_question_with_no_edit_counts_as_asked(tmp_path):
     assert t.tokens["input"] == 9 and t.usage_source == "messages"  # the result line had no totals
 
 
+def test_a_safety_filters_refusal_is_not_an_error_of_the_harness(tmp_path):
+    path = tmp_path / "t.jsonl"
+    said = "API Error: Haiku 5.5 can't help with this. Start a new session to continue."
+    lines = [
+        {"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "claude-haiku-5-5", "api_refusal_category": "bio"},
+        {"type": "assistant", "message": {"model": "<synthetic>", "stop_reason": "refusal", "content": [{"type": "text", "text": said}]}},
+        {"type": "result", "subtype": "success", "is_error": True, "stop_reason": "refusal", "terminal_reason": "api_error", "result": said},
+    ]
+    path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    t = agents.read_claude_transcript(path)
+    assert (t.status, t.stop) == ("refused", "safety filter (bio)")
+    path.write_text(json.dumps(lines[2]) + "\n")
+    assert agents.read_claude_transcript(path).stop == "safety filter (no category given)"
+    path.write_text(json.dumps({**lines[2], "stop_reason": "end_turn"}) + "\n")
+    assert agents.read_claude_transcript(path).status == "error"
+
+
 def test_unknown_models_in_a_transcript_are_named_not_priced(tmp_path):
     path = tmp_path / "t.jsonl"
     path.write_text(json.dumps({"type": "result", "subtype": "success", "modelUsage": {

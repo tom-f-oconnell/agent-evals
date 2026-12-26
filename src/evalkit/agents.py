@@ -255,6 +255,7 @@ class Transcript:
     subtype: str | None = None  #: success, error_max_turns, error_max_budget_usd, error_during_execution, ...
     is_error: bool = False
     status: str = "error"  #: mapped to a RunRecord status
+    refusal: str | None = None  #: the category a safety filter named when it stopped the model
     stop: str | None = None  #: more detail for a status that is not ok
     tokens: dict = field(default_factory=records.token_counts)  #: all models together
     model_usage: dict = field(default_factory=dict)  #: {model id: tokens}
@@ -320,6 +321,8 @@ def read_claude_transcript(path: str | os.PathLike) -> Transcript:
             if kind == "system" and event.get("subtype") == "init":
                 t.agent_version = event.get("claude_code_version") or t.agent_version
                 t.session_id = event.get("session_id") or t.session_id
+            elif kind == "system" and event.get("api_refusal_category"):
+                t.refusal = str(event["api_refusal_category"])
             elif kind == "assistant":
                 message = event.get("message") or {}
                 if event.get("parent_tool_use_id"):
@@ -390,6 +393,8 @@ def read_claude_transcript(path: str | os.PathLike) -> Transcript:
         t.status, t.stop = "timeout", "max_turns"
     elif t.subtype == "error_max_budget_usd":
         t.status, t.stop = "budget", "max_budget_usd"
+    elif result.get("stop_reason") == "refusal":
+        t.status, t.stop = "refused", f"safety filter ({t.refusal or 'no category given'})"
     else:
         t.status, t.stop = "error", (t.subtype if t.subtype and t.subtype != "success" else "the result line says error")
     return t

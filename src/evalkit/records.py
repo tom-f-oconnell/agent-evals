@@ -35,7 +35,9 @@ EVALS = ("bugfix", "replay", "search")
 #: error   the agent or the harness failed
 #: asked   the agent stopped to ask a question that nobody was there to answer
 #: limited the usage limit of a Claude plan cut it short, so it has to be run again and gets no reward
-STATUSES = ("ok", "timeout", "budget", "error", "asked", "limited")
+#: refused a safety filter of the service stopped the model on this task. That is how the model answers it, so the run
+#:         counts, and a report should give these runs a line of their own
+STATUSES = ("ok", "timeout", "budget", "error", "asked", "limited", "refused")
 
 #: Every record has these four token counts. ``input`` is input that was not
 #: read from or written to the cache, ``cache_write`` is all input written to
