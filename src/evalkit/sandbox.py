@@ -330,7 +330,7 @@ def setup_commands(allow: Sequence[str] = DEFAULT_ALLOW, *, log_dir: "str | None
         user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") and os.getuid() != 0 else "65534:65534"
     start = [runtime, "run", "-d", "--name", proxy_name, "--network", network, "--restart", "unless-stopped",
              "--user", user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-             "--memory", "256m", "--pids-limit", "256",
+             "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "256",
              "-v", f"{module_path}:/proxy.py:ro"]
     args = ["python3", "/proxy.py", "proxy", "--listen", f"0.0.0.0:{port}"]
     if log_dir:
