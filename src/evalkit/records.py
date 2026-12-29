@@ -27,7 +27,7 @@ try:  # file locking is only there on POSIX; appends are still one write() call 
 except ImportError:  # pragma: no cover
     _fcntl = None
 
-EVALS = ("bugfix", "replay", "search")
+EVALS = ("bugfix", "replay", "review", "search")
 
 #: ok      the run ended by itself (whatever it scored)
 #: timeout it hit the wall-clock limit or the turn limit
@@ -148,7 +148,7 @@ class RunRecord:
     made, so a bad value fails where it is written and not later in a report.
     """
 
-    eval: str  #: "bugfix", "replay" or "search"
+    eval: str  #: one of `EVALS`
     task_id: str
     model: str
     setup: str = ""  #: a named variant of the same eval, for example "keyword" or "vector"
