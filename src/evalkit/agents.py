@@ -279,13 +279,21 @@ _EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 
 def _model_usage_tokens(usage: Mapping) -> dict:
-    """One entry of the result line's ``modelUsage`` as a ``tokens`` dict."""
-    return records.normalize_tokens({
+    """One entry of the result line's ``modelUsage`` as a ``tokens`` dict.
+
+    ``cacheCreationEphemeral1hInputTokens``, where there is one, becomes ``cache_write_1h``: those
+    writes cost more, and all of them have the one-hour lifetime in sessions on a Claude plan.
+    """
+    out = {
         "input": int(usage.get("inputTokens") or 0),
         "cache_write": int(usage.get("cacheCreationInputTokens") or 0),
         "cache_read": int(usage.get("cacheReadInputTokens") or 0),
         "output": int(usage.get("outputTokens") or 0),
-    })
+    }
+    one_hour = int(usage.get("cacheCreationEphemeral1hInputTokens") or 0)
+    if one_hour:
+        out["cache_write_1h"] = min(one_hour, out["cache_write"])
+    return records.normalize_tokens(out)
 
 
 def _ends_with_question(text: str) -> bool:
@@ -405,7 +413,9 @@ def transcript_cost_usd(t: Transcript, on: Any = None) -> tuple[float | None, li
 
     Returns the cost and the models that have no price. The cost is None when no model could be
     priced. Each model is priced on its own totals. A request whose own prompt is over a model's
-    long-prompt limit is charged the extra for that request.
+    long-prompt limit is charged the extra for that request. The stream's messages leave out most of
+    the output, so for a model with such a limit this comes out too low, and Claude Code's own
+    figure (``cost_reported_usd``) is the one to use.
     """
     total, priced, unpriced = 0.0, False, []
     for model, tokens in t.model_usage.items():

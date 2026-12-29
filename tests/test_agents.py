@@ -251,6 +251,16 @@ def test_unknown_models_in_a_transcript_are_named_not_priced(tmp_path):
     assert t.tokens["input"] == 1_000_005
 
 
+def test_one_hour_cache_writes_in_the_result_line_are_priced_as_such(tmp_path):
+    path = tmp_path / "t.jsonl"
+    usage = {"inputTokens": 0, "cacheCreationInputTokens": 1_000_000, "cacheCreationEphemeral5mInputTokens": 250_000,
+             "cacheCreationEphemeral1hInputTokens": 750_000}
+    path.write_text(json.dumps({"type": "result", "subtype": "success", "modelUsage": {"claude-opus-5-6": usage}}) + "\n")
+    t = agents.read_claude_transcript(path)
+    assert t.tokens["cache_write"] == 1_000_000 and t.tokens["cache_write_1h"] == 750_000
+    assert agents.transcript_cost_usd(t)[0] == pytest.approx(0.25 * 5 + 0.75 * 8)
+
+
 # ---- the ledger
 
 
